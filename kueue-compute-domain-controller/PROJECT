@@ -3,7 +3,7 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: gke.io
+domain: kueue-addons.gke.io
 layout:
 - go.kubebuilder.io/v4
 projectName: kueue-compute-domain

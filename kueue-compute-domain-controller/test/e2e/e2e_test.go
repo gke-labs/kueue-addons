@@ -34,7 +34,7 @@ import (
 )
 
 // namespace where the project is deployed in
-const namespace = "kueue-gpu-ac"
+const namespace = "kueue-addons-system"
 
 // serviceAccountName created for the project
 const serviceAccountName = "kueue-compute-domain-controller-manager"
