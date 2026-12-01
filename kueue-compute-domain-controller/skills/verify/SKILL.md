@@ -19,6 +19,7 @@ Before pushing changes, opening or updating a pull request, or handing Go change
    make lint-config
    make lint
    make test
+   make test-integration
    ```
    If `go.mod` or `go.sum` changed, also run `go mod tidy` and confirm no unexpected diff remains.
 2. If Kustomize manifests under `config/` changed, verify they render cleanly (`kubectl kustomize config/default > /dev/null`).
