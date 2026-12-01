@@ -1,0 +1,46 @@
+/*
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package constants
+
+const (
+	// ControllerName identifies this AdmissionCheck controller in AdmissionCheck.spec.controllerName
+	// and is used as the Server-Side Apply field manager name.
+	ControllerName = "kueue-addons.gke.io/compute-domain"
+
+	keyPrefix = "compute-domain.kueue-addons.gke.io"
+
+	// PodComputeDomainLabel is set on Pod templates and Pods (via PodSetUpdates)
+	// to the name of the ComputeDomain and its ResourceClaimTemplate.
+	PodComputeDomainLabel = keyPrefix + "/name"
+
+	// PodContainersAnnotation is set on Pod templates and Pods (via PodSetUpdates)
+	// to the comma-separated names of containers and init containers that receive the claim.
+	PodContainersAnnotation = keyPrefix + "/containers"
+
+	// WorkloadUIDLabel is set on each managed ComputeDomain to the UID of its owner Workload.
+	WorkloadUIDLabel = keyPrefix + "/workload-uid"
+
+	// ActivatedAnnotation is set to "true" on a ComputeDomain once its ResourceClaimTemplate
+	// exists and before the AdmissionCheck is marked Ready.
+	ActivatedAnnotation = keyPrefix + "/activated"
+
+	// TeardownStartedAtAnnotation records the start time of the teardown wait on a stale ComputeDomain.
+	TeardownStartedAtAnnotation = keyPrefix + "/teardown-started-at"
+
+	// PodResourceClaimName is the name of the ResourceClaim injected into managed Pods.
+	PodResourceClaimName = "kueue-addons-compute-domain-channel"
+)

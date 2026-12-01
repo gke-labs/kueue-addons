@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2" // nolint:revive,staticcheck
@@ -30,6 +31,8 @@ import (
 const (
 	certmanagerVersion = "v1.21.1"
 	certmanagerURLTmpl = "https://github.com/cert-manager/cert-manager/releases/download/%s/cert-manager.yaml"
+
+	kueueCRDGroupSuffix = ".kueue.x-k8s.io"
 
 	defaultKindBinary  = "kind"
 	defaultKindCluster = "kind"
@@ -131,6 +134,59 @@ func IsCertManagerCRDsInstalled() bool {
 	}
 
 	return false
+}
+
+// IsKueueCRDsInstalled reports whether any Kueue CRD is installed in the cluster.
+func IsKueueCRDsInstalled() (bool, error) {
+	cmd := exec.Command("kubectl", "get", "crds", "-o", "name")
+	output, err := Run(cmd)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range GetNonEmptyLines(output) {
+		if strings.HasSuffix(line, kueueCRDGroupSuffix) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// InstallKueueCRDs installs the Kueue CRDs from the go.mod-pinned sigs.k8s.io/kueue module.
+func InstallKueueCRDs() error {
+	crdDir, err := KueueCRDDir()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("kubectl", "apply", "--server-side", "-f", crdDir)
+	if _, err := Run(cmd); err != nil {
+		return err
+	}
+	cmd = exec.Command("kubectl", "wait", "--for=condition=Established",
+		"crd/admissionchecks.kueue.x-k8s.io", "crd/workloads.kueue.x-k8s.io", "--timeout=1m")
+	_, err = Run(cmd)
+	return err
+}
+
+// UninstallKueueCRDs deletes the Kueue CRDs installed from the go.mod-pinned sigs.k8s.io/kueue module.
+func UninstallKueueCRDs() {
+	crdDir, err := KueueCRDDir()
+	if err != nil {
+		warnError(err)
+		return
+	}
+	cmd := exec.Command("kubectl", "delete", "--ignore-not-found=true", "-f", crdDir)
+	if _, err := Run(cmd); err != nil {
+		warnError(err)
+	}
+}
+
+// KueueCRDDir returns the path to the CRD bases directory inside the go.mod-pinned sigs.k8s.io/kueue module.
+func KueueCRDDir() (string, error) {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/kueue").Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve sigs.k8s.io/kueue module directory: %w", err)
+	}
+	return filepath.Join(strings.TrimSpace(string(out)), "config", "components", "crd", "bases"), nil
 }
 
 // LoadImageToKindClusterWithName loads a local docker image to the kind cluster

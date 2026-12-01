@@ -36,6 +36,8 @@ var (
 	managerImage = "example.com/kueue-compute-domain:v0.0.1"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
+	// shouldCleanupKueueCRDs tracks whether the Kueue CRDs were installed by this suite.
+	shouldCleanupKueueCRDs = false
 )
 
 // TestE2E runs the e2e test suite to validate the solution in an isolated environment.
@@ -64,9 +66,11 @@ var _ = BeforeSuite(func() {
 
 	configureKubectlKubeRC()
 	setupCertManager()
+	setupKueueCRDs()
 })
 
 var _ = AfterSuite(func() {
+	teardownKueueCRDs()
 	teardownCertManager()
 })
 
@@ -116,4 +120,35 @@ func teardownCertManager() {
 
 	By("uninstalling CertManager")
 	utils.UninstallCertManager()
+}
+
+// setupKueueCRDs installs the Kueue CRDs that the manager watches.
+// Skips installation if Kueue CRDs are already present, so that the suite never
+// replaces or removes a Kueue installation that it does not own.
+func setupKueueCRDs() {
+	By("checking if Kueue CRDs are already installed")
+	installed, err := utils.IsKueueCRDsInstalled()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to check for Kueue CRDs")
+	if installed {
+		_, _ = fmt.Fprintf(GinkgoWriter, "Kueue CRDs are already installed. Skipping installation.\n")
+		return
+	}
+
+	// Mark for cleanup before installation to handle interruptions and partial installs.
+	shouldCleanupKueueCRDs = true
+
+	By("installing Kueue CRDs")
+	Expect(utils.InstallKueueCRDs()).To(Succeed(), "Failed to install Kueue CRDs")
+}
+
+// teardownKueueCRDs uninstalls the Kueue CRDs if they were installed by setupKueueCRDs.
+// This ensures we only remove what we installed.
+func teardownKueueCRDs() {
+	if !shouldCleanupKueueCRDs {
+		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping Kueue CRDs cleanup (not installed by this suite)\n")
+		return
+	}
+
+	By("uninstalling Kueue CRDs")
+	utils.UninstallKueueCRDs()
 }
