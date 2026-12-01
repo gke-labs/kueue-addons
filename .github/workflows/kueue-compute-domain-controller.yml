@@ -2,6 +2,8 @@ name: kueue-compute-domain-controller
 
 on:
   push:
+    branches:
+      - main
     paths:
       - 'kueue-compute-domain-controller/**'
       - '.github/workflows/kueue-compute-domain-controller.yml'
@@ -56,7 +58,7 @@ jobs:
 
       - name: Running Tests
         run: |
-          go mod tidy
+          go mod tidy -diff
           make test
 
   test-e2e:
@@ -75,9 +77,11 @@ jobs:
         with:
           go-version-file: kueue-compute-domain-controller/go.mod
 
-      - name: Install the latest version of kind
+      - name: Install kind
+        env:
+          KIND_VERSION: v0.33.0
         run: |
-          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          curl -fsSL -o ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-$(go env GOARCH)"
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
 
@@ -88,5 +92,5 @@ jobs:
         env:
           CERT_MANAGER_INSTALL_SKIP: "true"
         run: |
-          go mod tidy
+          go mod tidy -diff
           make test-e2e
