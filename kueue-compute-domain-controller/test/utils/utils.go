@@ -19,6 +19,7 @@ package utils
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -186,7 +187,12 @@ func KueueCRDDir() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve sigs.k8s.io/kueue module directory: %w", err)
 	}
-	return filepath.Join(strings.TrimSpace(string(out)), "config", "components", "crd", "bases"), nil
+	moduleDir := strings.TrimSpace(string(out))
+	if moduleDir == "" {
+		// go list prints an empty directory when the module source is not in the module cache.
+		return "", errors.New("sigs.k8s.io/kueue is not in the Go module cache; run 'go mod download sigs.k8s.io/kueue'")
+	}
+	return filepath.Join(moduleDir, "config", "components", "crd", "bases"), nil
 }
 
 // LoadImageToKindClusterWithName loads a local docker image to the kind cluster

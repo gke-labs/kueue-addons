@@ -134,17 +134,49 @@ var _ = ginkgo.Describe("AdmissionCheckReconciler", func() {
 	})
 
 	ginkgo.It("ignores AdmissionChecks targeting another controller", func(ctx ginkgo.SpecContext) {
-		ac := utiltesting.MakeAdmissionCheck("other-controller-check").
+		ginkgo.By("waiting until the reconciler sets Active on a managed AdmissionCheck")
+		before := utiltesting.MakeAdmissionCheck("managed-before-other").
+			ControllerName(constants.ControllerName).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, before)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, before))).To(gomega.Succeed())
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			got := &kueue.AdmissionCheck{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(before), got)).To(gomega.Succeed())
+			g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.AdmissionCheckActive)).To(gomega.BeTrue())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("creating an AdmissionCheck of another controller")
+		other := utiltesting.MakeAdmissionCheck("other-controller-check").
 			ControllerName("example.io/other-controller").
 			Obj()
-		gomega.Expect(k8sClient.Create(ctx, ac)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, other)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
-			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ac))).To(gomega.Succeed())
+			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, other))).To(gomega.Succeed())
 		})
 
+		// The reconciler has one worker and handles events in order. So when it has set Active on
+		// a managed AdmissionCheck that was created later, it has also seen the other AdmissionCheck.
+		ginkgo.By("waiting until the reconciler sets Active on a managed AdmissionCheck that was created later")
+		after := utiltesting.MakeAdmissionCheck("managed-after-other").
+			ControllerName(constants.ControllerName).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, after)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, after))).To(gomega.Succeed())
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			got := &kueue.AdmissionCheck{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(after), got)).To(gomega.Succeed())
+			g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.AdmissionCheckActive)).To(gomega.BeTrue())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("verifying that the AdmissionCheck of the other controller has no conditions")
 		gomega.Consistently(func(g gomega.Gomega) {
 			got := &kueue.AdmissionCheck{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), got)).To(gomega.Succeed())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), got)).To(gomega.Succeed())
 			g.Expect(got.Status.Conditions).To(gomega.BeEmpty())
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 	})
