@@ -25,13 +25,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
 )
 
@@ -139,6 +143,16 @@ var _ = Describe("Manager", Ordered, func() {
 				fmt.Println("Pod description:\n", podDescription)
 			} else {
 				fmt.Println("Failed to describe controller pod")
+			}
+
+			By("Fetching Kueue controller manager logs")
+			cmd = exec.Command("kubectl", "logs", "-n", "kueue-system",
+				"-l", "control-plane=controller-manager", "--tail=100")
+			kueueLogs, err := utils.Run(cmd)
+			if err == nil {
+				_, _ = fmt.Fprintf(GinkgoWriter, "Kueue controller logs:\n%s\n", kueueLogs)
+			} else {
+				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kueue controller logs: %s\n", err)
 			}
 		}
 	})
@@ -276,49 +290,46 @@ var _ = Describe("Manager", Ordered, func() {
 
 		// +kubebuilder:scaffold:e2e-webhooks-checks
 
-		It("should reconcile the Active condition on AdmissionChecks", func() {
-			const acName = "compute-domain-e2e"
-			DeferCleanup(func() {
-				Expect(utils.KubectlDelete("admissioncheck", acName)).To(
-					Succeed(), "Failed to delete the AdmissionCheck",
-				)
-			})
-
+		It("should reconcile the Active condition on AdmissionChecks", func(ctx SpecContext) {
 			By("creating a managed AdmissionCheck without parameters")
-			acYAML := fmt.Sprintf(`apiVersion: kueue.x-k8s.io/v1beta2
-kind: AdmissionCheck
-metadata:
-  name: %s
-spec:
-  controllerName: %s
-`, acName, constants.ControllerName)
-			cmd := exec.Command("kubectl", "apply", "-f", "-")
-			cmd.Stdin = strings.NewReader(acYAML)
-			_, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create AdmissionCheck")
+			ac := utiltesting.MakeAdmissionCheck("compute-domain-e2e").
+				ControllerName(constants.ControllerName).
+				Obj()
+			Expect(k8sClient.Create(ctx, ac)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ac))).To(Succeed())
+			})
 
 			By("verifying Active becomes True")
 			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "admissioncheck", acName,
-					"-o", "jsonpath={.status.conditions[?(@.type=='Active')].status}:{.status.conditions[?(@.type=='Active')].reason}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("True:Active"))
+				got := &kueue.AdmissionCheck{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), got)).To(Succeed())
+				cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.AdmissionCheckActive)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Reason).To(Equal("Active"))
 			}).Should(Succeed())
 
 			By("setting spec.parameters on the AdmissionCheck")
-			cmd = exec.Command("kubectl", "patch", "admissioncheck", acName, "--type=merge",
-				"-p", `{"spec":{"parameters":{"apiGroup":"example.io","kind":"Config","name":"unsupported"}}}`)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to patch AdmissionCheck parameters")
+			Eventually(func(g Gomega) {
+				current := &kueue.AdmissionCheck{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), current)).To(Succeed())
+				current.Spec.Parameters = &kueue.AdmissionCheckParametersReference{
+					APIGroup: "example.io",
+					Kind:     "Config",
+					Name:     "unsupported",
+				}
+				g.Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			}).Should(Succeed())
 
 			By("verifying Active becomes False with ParametersNotSupported")
 			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "admissioncheck", acName,
-					"-o", "jsonpath={.status.conditions[?(@.type=='Active')].status}:{.status.conditions[?(@.type=='Active')].reason}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("False:ParametersNotSupported"))
+				got := &kueue.AdmissionCheck{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), got)).To(Succeed())
+				cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.AdmissionCheckActive)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("ParametersNotSupported"))
 			}).Should(Succeed())
 		})
 	})

@@ -27,6 +27,11 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
 )
@@ -36,12 +41,12 @@ var (
 	managerImage = "example.com/kueue-compute-domain:v0.0.1"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
-	// shouldCleanupKueueCRDs tracks whether the Kueue CRDs were installed by this suite.
-	shouldCleanupKueueCRDs = false
+	// k8sClient is a direct controller-runtime client connected to the e2e cluster.
+	k8sClient client.Client
 )
 
 // TestE2E runs the e2e test suite to validate the solution in an isolated environment.
-// The default setup requires Kind and CertManager.
+// The default setup requires Kind, Kueue, and CertManager.
 //
 // To enable kubectl kuberc (use custom kubectl configurations), set: KUBECTL_KUBERC=true
 // By default, kuberc is disabled to ensure consistent test behavior across different environments.
@@ -53,6 +58,10 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
+	configureKubectlKubeRC()
+	verifyClusterPrerequisites()
+	initK8sClient()
+
 	By("building the manager image")
 	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
 	_, err := utils.Run(cmd)
@@ -64,13 +73,10 @@ var _ = BeforeSuite(func() {
 	err = utils.LoadImageToKindClusterWithName(managerImage)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
 
-	configureKubectlKubeRC()
 	setupCertManager()
-	setupKueueCRDs()
 })
 
 var _ = AfterSuite(func() {
-	teardownKueueCRDs()
 	teardownCertManager()
 })
 
@@ -122,33 +128,25 @@ func teardownCertManager() {
 	Expect(utils.UninstallCertManager()).To(Succeed(), "Failed to uninstall CertManager")
 }
 
-// setupKueueCRDs installs the Kueue CRDs that the manager watches.
-// Skips installation if Kueue CRDs are already present, so that the suite never
-// replaces or removes a Kueue installation that it does not own.
-func setupKueueCRDs() {
-	By("checking if Kueue CRDs are already installed")
-	installed, err := utils.IsKueueCRDsInstalled()
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to check for Kueue CRDs")
-	if installed {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Kueue CRDs are already installed. Skipping installation.\n")
-		return
-	}
-
-	// Mark for cleanup before installation to handle interruptions and partial installs.
-	shouldCleanupKueueCRDs = true
-
-	By("installing Kueue CRDs")
-	Expect(utils.InstallKueueCRDs()).To(Succeed(), "Failed to install Kueue CRDs")
+// verifyClusterPrerequisites checks that Kueue is installed in the target cluster
+// (installed by `make setup-test-e2e`).
+func verifyClusterPrerequisites() {
+	By("checking that Kueue is installed")
+	kueueInstalled, err := utils.IsKueueInstalled()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to check for Kueue")
+	ExpectWithOffset(1, kueueInstalled).To(BeTrue(),
+		"Kueue is not installed in the cluster; run 'make install-kueue' or 'make setup-test-e2e'")
 }
 
-// teardownKueueCRDs uninstalls the Kueue CRDs if they were installed by setupKueueCRDs.
-// This ensures we only remove what we installed.
-func teardownKueueCRDs() {
-	if !shouldCleanupKueueCRDs {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping Kueue CRDs cleanup (not installed by this suite)\n")
-		return
-	}
+func initK8sClient() {
+	By("initializing Kubernetes client for the e2e cluster")
+	cfg, err := ctrl.GetConfig()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load kubeconfig")
 
-	By("uninstalling Kueue CRDs")
-	Expect(utils.UninstallKueueCRDs()).To(Succeed(), "Failed to uninstall Kueue CRDs")
+	scheme := runtime.NewScheme()
+	ExpectWithOffset(1, clientgoscheme.AddToScheme(scheme)).To(Succeed())
+	ExpectWithOffset(1, kueue.AddToScheme(scheme)).To(Succeed())
+
+	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to create Kubernetes client")
 }
