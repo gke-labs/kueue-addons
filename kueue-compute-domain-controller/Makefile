@@ -79,7 +79,7 @@ test-integration: manifests generate fmt vet setup-envtest ## Run integration te
 KIND_CLUSTER ?= kueue-compute-domain-test-e2e
 
 .PHONY: setup-test-e2e
-setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
+setup-test-e2e: ## Set up a Kind cluster with the ComputeDomain CRD for e2e tests
 	@command -v $(KIND) >/dev/null 2>&1 || { \
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
@@ -91,6 +91,18 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
 			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
 	esac
+	$(MAKE) install-compute-domain-crd
+
+COMPUTE_DOMAIN_CRD_DIR = $(shell go mod download sigs.k8s.io/dra-driver-nvidia-gpu >/dev/null && go list -m -f '{{.Dir}}' sigs.k8s.io/dra-driver-nvidia-gpu)/deployments/helm/dra-driver-nvidia-gpu/crds
+
+.PHONY: install-compute-domain-crd
+install-compute-domain-crd: ## Install the ComputeDomain CRD (from go.mod) into the current cluster
+	"$(KUBECTL)" apply --server-side -f "$(COMPUTE_DOMAIN_CRD_DIR)"
+	"$(KUBECTL)" wait --for=condition=Established crd/computedomains.resource.nvidia.com --timeout=1m
+
+.PHONY: uninstall-compute-domain-crd
+uninstall-compute-domain-crd: ## Uninstall the ComputeDomain CRD (from go.mod) from the current cluster
+	"$(KUBECTL)" delete --ignore-not-found=true -f "$(COMPUTE_DOMAIN_CRD_DIR)"
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.

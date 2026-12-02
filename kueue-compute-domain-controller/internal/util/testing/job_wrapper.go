@@ -1,0 +1,102 @@
+/*
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package testing
+
+import (
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+)
+
+const kueueQueueNameLabel = "kueue.x-k8s.io/queue-name"
+
+// JobWrapper wraps a batchv1.Job for constructing test fixtures.
+type JobWrapper struct {
+	batchv1.Job
+}
+
+// MakeJob returns a new JobWrapper with RestartPolicy=Never by default.
+func MakeJob(name, namespace string) *JobWrapper {
+	return &JobWrapper{
+		Name:      name,
+		Namespace: namespace,
+		Spec: batchv1.JobSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+				},
+			},
+		},
+	}
+}
+
+// Obj returns the underlying Job object.
+func (w *JobWrapper) Obj() *batchv1.Job {
+	return w.DeepCopy()
+}
+
+// Queue sets the Kueue LocalQueue label on the Job.
+func (w *JobWrapper) Queue(queueName string) *JobWrapper {
+	if w.Labels == nil {
+		w.Labels = make(map[string]string, 1)
+	}
+	w.Labels[kueueQueueNameLabel] = queueName
+	return w
+}
+
+// Suspend sets spec.suspend.
+func (w *JobWrapper) Suspend(suspend bool) *JobWrapper {
+	w.Spec.Suspend = &suspend
+	return w
+}
+
+// Parallelism sets spec.parallelism.
+func (w *JobWrapper) Parallelism(n int32) *JobWrapper {
+	w.Spec.Parallelism = &n
+	return w
+}
+
+// Completions sets spec.completions.
+func (w *JobWrapper) Completions(n int32) *JobWrapper {
+	w.Spec.Completions = &n
+	return w
+}
+
+// Container appends a container with the given resource requests and limits.
+func (w *JobWrapper) Container(name string, requests, limits corev1.ResourceList) *JobWrapper {
+	w.Spec.Template.Spec.Containers = append(w.Spec.Template.Spec.Containers, corev1.Container{
+		Name:  name,
+		Image: defaultContainerImage,
+		Resources: corev1.ResourceRequirements{
+			Requests: requests,
+			Limits:   limits,
+		},
+	})
+	return w
+}
+
+// InitContainer appends an init container with the given resource requests and limits.
+func (w *JobWrapper) InitContainer(name string, requests, limits corev1.ResourceList) *JobWrapper {
+	w.Spec.Template.Spec.InitContainers = append(w.Spec.Template.Spec.InitContainers, corev1.Container{
+		Name:  name,
+		Image: defaultContainerImage,
+		Resources: corev1.ResourceRequirements{
+			Requests: requests,
+			Limits:   limits,
+		},
+	})
+	return w
+}

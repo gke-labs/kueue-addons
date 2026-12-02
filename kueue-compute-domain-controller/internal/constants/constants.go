@@ -38,9 +38,24 @@ const (
 	// exists and before the AdmissionCheck is marked Ready.
 	ActivatedAnnotation = keyPrefix + "/activated"
 
+	// ActivatedAnnotationValue is the value written to ActivatedAnnotation when activated.
+	ActivatedAnnotationValue = "true"
+
 	// TeardownStartedAtAnnotation records the start time of the teardown wait on a stale ComputeDomain.
 	TeardownStartedAtAnnotation = keyPrefix + "/teardown-started-at"
 
 	// PodResourceClaimName is the name of the ResourceClaim injected into managed Pods.
 	PodResourceClaimName = "kueue-addons-compute-domain-channel"
+
+	// DriverComputeDomainLabel is set by dra-driver-nvidia-gpu on ResourceClaimTemplate objects
+	// to the UID of the ComputeDomain that owns them.
+	// Defined locally because dra-driver-nvidia-gpu v0.5.1 keeps these keys unexported in package main.
+	DriverComputeDomainLabel = "resource.nvidia.com/computeDomain"
+
+	// DriverComputeDomainTargetLabel is set by dra-driver-nvidia-gpu on ResourceClaimTemplate objects
+	// to distinguish workload claim templates from daemon claim templates.
+	DriverComputeDomainTargetLabel = "resource.nvidia.com/computeDomainTarget"
+
+	// DriverComputeDomainTargetWorkload is the value of DriverComputeDomainTargetLabel for workload claim templates.
+	DriverComputeDomainTargetWorkload = "Workload"
 )
