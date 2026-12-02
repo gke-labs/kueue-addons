@@ -27,6 +27,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -34,6 +35,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/config"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -44,6 +49,7 @@ var (
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(kueue.AddToScheme(scheme))
 
 	// +kubebuilder:scaffold:scheme
 }
@@ -78,6 +84,8 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	cfg := config.New()
+	cfg.AddFlags(flag.CommandLine)
 	opts := zap.Options{
 		Development: true,
 	}
@@ -85,6 +93,16 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if err := cfg.Validate(); err != nil {
+		setupLog.Error(err, "Invalid controller configuration")
+		os.Exit(1)
+	}
+	setupLog.Info(
+		"Loaded controller configuration",
+		"managedResources", sets.List(cfg.ManagedResources),
+		"teardownTimeout", cfg.TeardownTimeout,
+	)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -178,6 +196,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := controller.NewAdmissionCheckReconciler(mgr.GetClient()).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "AdmissionCheck")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

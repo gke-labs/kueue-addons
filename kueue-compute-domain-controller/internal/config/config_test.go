@@ -1,0 +1,199 @@
+/*
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package config
+
+import (
+	"flag"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+)
+
+func TestConfigFlagsAndValidate(t *testing.T) {
+	testCases := map[string]struct {
+		args                []string
+		wantManaged         sets.Set[corev1.ResourceName]
+		wantTeardownTimeout time.Duration
+		wantErrs            []error
+	}{
+		"defaults": {
+			wantManaged:         sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout: 5 * time.Minute,
+		},
+		"multiple unique resources with surrounding whitespace": {
+			args: []string{
+				"--managed-resources=nvidia.com/gpu, nvidia.com/mig-1g.24gb, example.com/gpu_0",
+			},
+			wantManaged: sets.New[corev1.ResourceName](
+				"nvidia.com/gpu",
+				"nvidia.com/mig-1g.24gb",
+				"example.com/gpu_0",
+			),
+			wantTeardownTimeout: 5 * time.Minute,
+		},
+		"maximum 8 unique resources": {
+			args: []string{
+				"--managed-resources=a.io/r1,a.io/r2,a.io/r3,a.io/r4,a.io/r5,a.io/r6,a.io/r7,a.io/r8",
+			},
+			wantManaged: sets.New[corev1.ResourceName](
+				"a.io/r1", "a.io/r2", "a.io/r3", "a.io/r4",
+				"a.io/r5", "a.io/r6", "a.io/r7", "a.io/r8",
+			),
+			wantTeardownTimeout: 5 * time.Minute,
+		},
+		"teardown timeout zero disables active pod wait": {
+			args:                []string{"--teardown-timeout=0s"},
+			wantManaged:         sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout: 0,
+		},
+		"teardown timeout at upper bound 1h": {
+			args:                []string{"--teardown-timeout=1h"},
+			wantManaged:         sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout: time.Hour,
+		},
+		"empty managed resources": {
+			args:     []string{"--managed-resources="},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"whitespace-only managed resources": {
+			args:     []string{"--managed-resources=   "},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"trailing comma produces empty entry": {
+			args:     []string{"--managed-resources=nvidia.com/gpu,"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"leading comma produces empty entry": {
+			args:     []string{"--managed-resources=,nvidia.com/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"consecutive commas produce empty entry": {
+			args:     []string{"--managed-resources=nvidia.com/gpu,,amd.com/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"more than 8 managed resources": {
+			args: []string{
+				"--managed-resources=a.io/r1,a.io/r2,a.io/r3,a.io/r4,a.io/r5,a.io/r6,a.io/r7,a.io/r8,a.io/r9",
+			},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"duplicate managed resources": {
+			args:     []string{"--managed-resources=nvidia.com/gpu,nvidia.com/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"duplicate managed resources with whitespace": {
+			args:     []string{"--managed-resources=nvidia.com/gpu, nvidia.com/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"invalid uppercase domain prefix": {
+			args:     []string{"--managed-resources=NVIDIA.COM/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"invalid empty resource suffix": {
+			args:     []string{"--managed-resources=nvidia.com/"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"invalid empty resource prefix": {
+			args:     []string{"--managed-resources=/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"invalid extra slash": {
+			args:     []string{"--managed-resources=nvidia.com/gpu/extra"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"invalid whitespace inside resource name": {
+			args:     []string{"--managed-resources=nvidia.com/gpu extra"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"standard resource name without domain prefix": {
+			args:     []string{"--managed-resources=cpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"device name without domain prefix": {
+			args:     []string{"--managed-resources=gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"resource name in the kubernetes.io namespace": {
+			args:     []string{"--managed-resources=kubernetes.io/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"resource name with the quota requests prefix": {
+			args:     []string{"--managed-resources=requests.nvidia.com/gpu"},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"domain prefix too long for the quota resource name": {
+			args: []string{
+				"--managed-resources=" + strings.Repeat(strings.Repeat("a", 49)+".", 4) + strings.Repeat("a", 50) + "/gpu",
+			},
+			wantErrs: []error{errInvalidManagedResources},
+		},
+		"negative teardown timeout": {
+			args:     []string{"--teardown-timeout=-1s"},
+			wantErrs: []error{errInvalidTeardownTimeout},
+		},
+		"teardown timeout above 1h": {
+			args:     []string{"--teardown-timeout=1h1s"},
+			wantErrs: []error{errInvalidTeardownTimeout},
+		},
+		"both flags invalid": {
+			args:     []string{"--managed-resources=", "--teardown-timeout=2h"},
+			wantErrs: []error{errInvalidManagedResources, errInvalidTeardownTimeout},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			cfg := New()
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			cfg.AddFlags(fs)
+
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatalf("failed to parse flags: %v", err)
+			}
+
+			err := cfg.Validate()
+			if len(tc.wantErrs) > 0 {
+				for _, wantErr := range tc.wantErrs {
+					if diff := cmp.Diff(wantErr, err, cmpopts.EquateErrors()); diff != "" {
+						t.Errorf("unexpected Validate() error (-want,+got):\n%s", diff)
+					}
+				}
+				if diff := cmp.Diff(sets.Set[corev1.ResourceName](nil), cfg.ManagedResources); diff != "" {
+					t.Errorf("expected ManagedResources to remain nil on validation error (-want,+got):\n%s", diff)
+				}
+				return
+			}
+			if diff := cmp.Diff(error(nil), err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("unexpected Validate() error (-want,+got):\n%s", diff)
+			}
+
+			if diff := cmp.Diff(tc.wantManaged, cfg.ManagedResources); diff != "" {
+				t.Errorf("unexpected ManagedResources (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantTeardownTimeout, cfg.TeardownTimeout); diff != "" {
+				t.Errorf("unexpected TeardownTimeout (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
