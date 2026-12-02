@@ -80,20 +80,24 @@ var _ = Describe("Manager", Ordered, func() {
 	// and deleting the namespace.
 	AfterAll(func() {
 		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace)
-		_, _ = utils.Run(cmd)
+		Expect(utils.KubectlDelete("pod", "curl-metrics", "-n", namespace)).To(
+			Succeed(), "Failed to delete the curl pod",
+		)
 
 		By("undeploying the controller-manager")
-		cmd = exec.Command("make", "undeploy")
-		_, _ = utils.Run(cmd)
+		cmd := exec.Command("make", "undeploy", "ignore-not-found=true")
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to undeploy the controller-manager")
 
 		By("uninstalling CRDs")
-		cmd = exec.Command("make", "uninstall")
-		_, _ = utils.Run(cmd)
+		cmd = exec.Command("make", "uninstall", "ignore-not-found=true")
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to uninstall CRDs")
 
 		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
+		Expect(utils.KubectlDelete("ns", namespace)).To(
+			Succeed(), "Failed to delete the manager namespace",
+		)
 	})
 
 	// After each test, check for failures and collect logs, events,
@@ -275,8 +279,9 @@ var _ = Describe("Manager", Ordered, func() {
 		It("should reconcile the Active condition on AdmissionChecks", func() {
 			const acName = "compute-domain-e2e"
 			DeferCleanup(func() {
-				cmd := exec.Command("kubectl", "delete", "admissioncheck", acName, "--ignore-not-found=true")
-				_, _ = utils.Run(cmd)
+				Expect(utils.KubectlDelete("admissioncheck", acName)).To(
+					Succeed(), "Failed to delete the AdmissionCheck",
+				)
 			})
 
 			By("creating a managed AdmissionCheck without parameters")

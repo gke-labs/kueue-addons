@@ -39,10 +39,6 @@ const (
 	defaultKindCluster = "kind"
 )
 
-func warnError(err error) {
-	_, _ = fmt.Fprintf(GinkgoWriter, "warning: %v\n", err)
-}
-
 // Run executes the provided command within this context
 func Run(cmd *exec.Cmd) (string, error) {
 	dir, _ := GetProjectDir()
@@ -63,26 +59,36 @@ func Run(cmd *exec.Cmd) (string, error) {
 	return string(output), nil
 }
 
-// UninstallCertManager uninstalls the cert manager
-func UninstallCertManager() {
-	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
-	cmd := exec.Command("kubectl", "delete", "-f", url)
-	if _, err := Run(cmd); err != nil {
-		warnError(err)
-	}
+// KubectlDelete deletes Kubernetes resources with --ignore-not-found=true and returns any other error.
+func KubectlDelete(args ...string) error {
+	cmd := exec.Command("kubectl", append([]string{"delete", "--ignore-not-found=true"}, args...)...)
+	_, err := Run(cmd)
+	return err
+}
 
-	// Delete leftover leases in kube-system (not cleaned by default)
+// UninstallCertManager uninstalls the cert manager
+func UninstallCertManager() error {
 	kubeSystemLeases := []string{
 		"cert-manager-cainjector-leader-election",
 		"cert-manager-controller",
 	}
+	errs := make([]error, 0, len(kubeSystemLeases)+1)
+
+	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
+	if err := KubectlDelete("-f", url); err != nil {
+		errs = append(errs, err)
+	}
+
+	// Delete leftover leases in kube-system (not cleaned by default)
 	for _, lease := range kubeSystemLeases {
-		cmd = exec.Command("kubectl", "delete", "lease", lease,
-			"-n", "kube-system", "--ignore-not-found", "--force", "--grace-period=0")
-		if _, err := Run(cmd); err != nil {
-			warnError(err)
+		err := KubectlDelete(
+			"lease", lease, "-n", "kube-system", "--force", "--grace-period=0",
+		)
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // InstallCertManager installs the cert manager bundle.
@@ -169,16 +175,12 @@ func InstallKueueCRDs() error {
 }
 
 // UninstallKueueCRDs deletes the Kueue CRDs installed from the go.mod-pinned sigs.k8s.io/kueue module.
-func UninstallKueueCRDs() {
+func UninstallKueueCRDs() error {
 	crdDir, err := KueueCRDDir()
 	if err != nil {
-		warnError(err)
-		return
+		return err
 	}
-	cmd := exec.Command("kubectl", "delete", "--ignore-not-found=true", "-f", crdDir)
-	if _, err := Run(cmd); err != nil {
-		warnError(err)
-	}
+	return KubectlDelete("-f", crdDir)
 }
 
 // KueueCRDDir returns the path to the CRD bases directory inside the go.mod-pinned sigs.k8s.io/kueue module.

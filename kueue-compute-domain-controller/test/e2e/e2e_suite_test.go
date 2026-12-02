@@ -119,7 +119,7 @@ func teardownCertManager() {
 	}
 
 	By("uninstalling CertManager")
-	utils.UninstallCertManager()
+	Expect(utils.UninstallCertManager()).To(Succeed(), "Failed to uninstall CertManager")
 }
 
 // setupKueueCRDs installs the Kueue CRDs that the manager watches.
@@ -150,5 +150,5 @@ func teardownKueueCRDs() {
 	}
 
 	By("uninstalling Kueue CRDs")
-	utils.UninstallKueueCRDs()
+	Expect(utils.UninstallKueueCRDs()).To(Succeed(), "Failed to uninstall Kueue CRDs")
 }
