@@ -19,6 +19,7 @@ package utils
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -27,13 +28,17 @@ import (
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2" // nolint:revive,staticcheck
+	"github.com/onsi/gomega"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
 	certmanagerVersion = "v1.21.1"
 	certmanagerURLTmpl = "https://github.com/cert-manager/cert-manager/releases/download/%s/cert-manager.yaml"
 
-	kueueCRDGroupSuffix = ".kueue.x-k8s.io"
+	kueueNamespace         = "kueue-system"
+	kueueManagerDeployment = "kueue-controller-manager"
 
 	defaultKindBinary  = "kind"
 	defaultKindCluster = "kind"
@@ -64,6 +69,35 @@ func KubectlDelete(args ...string) error {
 	cmd := exec.Command("kubectl", append([]string{"delete", "--ignore-not-found=true"}, args...)...)
 	_, err := Run(cmd)
 	return err
+}
+
+type objAsPtr[T any] interface {
+	client.Object
+	*T
+}
+
+// ExpectObjectToBeDeleted optionally deletes o and waits until the API server
+// returns NotFound for it, using Gomega's configured default Eventually timeout
+// and polling interval.
+func ExpectObjectToBeDeleted[PtrT objAsPtr[T], T any](
+	ctx context.Context,
+	c client.Client,
+	o PtrT,
+	deleteNow bool,
+) {
+	GinkgoHelper()
+	if o == nil {
+		return
+	}
+	if deleteNow {
+		gomega.Expect(client.IgnoreNotFound(c.Delete(ctx, o))).To(gomega.Succeed())
+	}
+	key := client.ObjectKeyFromObject(o)
+	gomega.Eventually(func(g gomega.Gomega) {
+		newObj := PtrT(new(T))
+		err := c.Get(ctx, key, newObj)
+		g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "expected %T %s to be deleted, got err: %v", o, key, err)
+	}).WithContext(ctx).Should(gomega.Succeed())
 }
 
 // UninstallCertManager uninstalls the cert manager
@@ -143,44 +177,15 @@ func IsCertManagerCRDsInstalled() bool {
 	return false
 }
 
-// IsKueueCRDsInstalled reports whether any Kueue CRD is installed in the cluster.
-func IsKueueCRDsInstalled() (bool, error) {
-	cmd := exec.Command("kubectl", "get", "crds", "-o", "name")
+// IsKueueInstalled reports whether the Kueue controller manager is installed in the cluster.
+func IsKueueInstalled() (bool, error) {
+	cmd := exec.Command("kubectl", "get", "deployment", kueueManagerDeployment,
+		"-n", kueueNamespace, "--ignore-not-found=true", "-o", "name")
 	output, err := Run(cmd)
 	if err != nil {
 		return false, err
 	}
-	for _, line := range GetNonEmptyLines(output) {
-		if strings.HasSuffix(line, kueueCRDGroupSuffix) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// InstallKueueCRDs installs the Kueue CRDs from the go.mod-pinned sigs.k8s.io/kueue module.
-func InstallKueueCRDs() error {
-	crdDir, err := KueueCRDDir()
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command("kubectl", "apply", "--server-side", "-f", crdDir)
-	if _, err := Run(cmd); err != nil {
-		return err
-	}
-	cmd = exec.Command("kubectl", "wait", "--for=condition=Established",
-		"crd/admissionchecks.kueue.x-k8s.io", "crd/workloads.kueue.x-k8s.io", "--timeout=1m")
-	_, err = Run(cmd)
-	return err
-}
-
-// UninstallKueueCRDs deletes the Kueue CRDs installed from the go.mod-pinned sigs.k8s.io/kueue module.
-func UninstallKueueCRDs() error {
-	crdDir, err := KueueCRDDir()
-	if err != nil {
-		return err
-	}
-	return KubectlDelete("-f", crdDir)
+	return strings.TrimSpace(output) != "", nil
 }
 
 // KueueCRDDir returns the path to the CRD bases directory inside the go.mod-pinned sigs.k8s.io/kueue module.

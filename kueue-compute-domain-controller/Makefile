@@ -79,19 +79,37 @@ test-integration: manifests generate fmt vet setup-envtest ## Run integration te
 KIND_CLUSTER ?= kueue-compute-domain-test-e2e
 
 .PHONY: setup-test-e2e
-setup-test-e2e: ## Set up a Kind cluster with the ComputeDomain CRD for e2e tests
+setup-test-e2e: ## Set up a Kind cluster with Kueue and the ComputeDomain CRD for e2e tests
 	@command -v $(KIND) >/dev/null 2>&1 || { \
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
 	}
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
-		*) \
-			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
-	esac
+	@if $(KIND) get clusters | grep -qx "$(KIND_CLUSTER)"; then \
+		echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation."; \
+		$(KIND) export kubeconfig --name "$(KIND_CLUSTER)"; \
+	else \
+		echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
+		$(KIND) create cluster --name "$(KIND_CLUSTER)"; \
+	fi
+	$(MAKE) install-kueue
 	$(MAKE) install-compute-domain-crd
+
+.PHONY: install-kueue
+install-kueue: ## Install Kueue (version derived from go.mod) into the current cluster if not present
+	@if "$(KUBECTL)" get deployment kueue-controller-manager -n "$(KUEUE_NAMESPACE)" >/dev/null 2>&1; then \
+		echo "Kueue is already installed. Skipping installation."; \
+	else \
+		echo "Installing Kueue $(KUEUE_VERSION)..."; \
+		"$(KUBECTL)" apply --server-side -f "$(KUEUE_MANIFESTS_URL)"; \
+	fi
+	"$(KUBECTL)" wait deployment.apps/kueue-controller-manager \
+		--for=condition=Available \
+		--namespace "$(KUEUE_NAMESPACE)" \
+		--timeout=5m
+
+.PHONY: uninstall-kueue
+uninstall-kueue: ## Uninstall Kueue (version derived from go.mod) from the current cluster
+	"$(KUBECTL)" delete --ignore-not-found=true -f "$(KUEUE_MANIFESTS_URL)"
 
 COMPUTE_DOMAIN_CRD_DIR = $(shell go mod download sigs.k8s.io/dra-driver-nvidia-gpu >/dev/null && go list -m -f '{{.Dir}}' sigs.k8s.io/dra-driver-nvidia-gpu)/deployments/helm/dra-driver-nvidia-gpu/crds
 
@@ -214,6 +232,13 @@ GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.8.1
 CONTROLLER_TOOLS_VERSION ?= v0.22.0
+
+#KUEUE_VERSION is the Kueue release to install for e2e tests, derived from go.mod
+KUEUE_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/kueue)'; \
+  [ -n "$$v" ] || { echo "Set KUEUE_VERSION manually (kueue replace has no tag)" >&2; exit 1; }; \
+  printf '%s\n' "$$v")
+KUEUE_MANIFESTS_URL ?= https://github.com/kubernetes-sigs/kueue/releases/download/$(KUEUE_VERSION)/manifests.yaml
+KUEUE_NAMESPACE := kueue-system
 
 #ENVTEST_VERSION is the controller-runtime version to use for setup-envtest, derived from go.mod
 ENVTEST_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \

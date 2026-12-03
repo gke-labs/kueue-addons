@@ -20,13 +20,26 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
 )
@@ -36,12 +49,12 @@ var (
 	managerImage = "example.com/kueue-compute-domain:v0.0.1"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
-	// shouldCleanupKueueCRDs tracks whether the Kueue CRDs were installed by this suite.
-	shouldCleanupKueueCRDs = false
+	// k8sClient is a direct controller-runtime client connected to the e2e cluster.
+	k8sClient client.Client
 )
 
 // TestE2E runs the e2e test suite to validate the solution in an isolated environment.
-// The default setup requires Kind and CertManager.
+// The default setup requires Kind, Kueue, and CertManager.
 //
 // To enable kubectl kuberc (use custom kubectl configurations), set: KUBECTL_KUBERC=true
 // By default, kuberc is disabled to ensure consistent test behavior across different environments.
@@ -52,7 +65,12 @@ func TestE2E(t *testing.T) {
 	RunSpecs(t, "e2e suite")
 }
 
-var _ = BeforeSuite(func() {
+var _ = BeforeSuite(func(ctx SpecContext) {
+	configureKubectlKubeRC()
+	verifyClusterPrerequisites()
+	initK8sClient()
+	waitForKueueAvailability(ctx)
+
 	By("building the manager image")
 	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
 	_, err := utils.Run(cmd)
@@ -64,13 +82,10 @@ var _ = BeforeSuite(func() {
 	err = utils.LoadImageToKindClusterWithName(managerImage)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
 
-	configureKubectlKubeRC()
 	setupCertManager()
-	setupKueueCRDs()
 })
 
 var _ = AfterSuite(func() {
-	teardownKueueCRDs()
 	teardownCertManager()
 })
 
@@ -122,33 +137,104 @@ func teardownCertManager() {
 	Expect(utils.UninstallCertManager()).To(Succeed(), "Failed to uninstall CertManager")
 }
 
-// setupKueueCRDs installs the Kueue CRDs that the manager watches.
-// Skips installation if Kueue CRDs are already present, so that the suite never
-// replaces or removes a Kueue installation that it does not own.
-func setupKueueCRDs() {
-	By("checking if Kueue CRDs are already installed")
-	installed, err := utils.IsKueueCRDsInstalled()
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to check for Kueue CRDs")
-	if installed {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Kueue CRDs are already installed. Skipping installation.\n")
-		return
-	}
-
-	// Mark for cleanup before installation to handle interruptions and partial installs.
-	shouldCleanupKueueCRDs = true
-
-	By("installing Kueue CRDs")
-	Expect(utils.InstallKueueCRDs()).To(Succeed(), "Failed to install Kueue CRDs")
+// verifyClusterPrerequisites checks that Kueue is installed in the target cluster
+// (installed by `make setup-test-e2e`).
+func verifyClusterPrerequisites() {
+	By("checking that Kueue is installed")
+	kueueInstalled, err := utils.IsKueueInstalled()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to check for Kueue")
+	ExpectWithOffset(1, kueueInstalled).To(BeTrue(),
+		"Kueue is not installed in the cluster; run 'make install-kueue' or 'make setup-test-e2e'")
 }
 
-// teardownKueueCRDs uninstalls the Kueue CRDs if they were installed by setupKueueCRDs.
-// This ensures we only remove what we installed.
-func teardownKueueCRDs() {
-	if !shouldCleanupKueueCRDs {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Skipping Kueue CRDs cleanup (not installed by this suite)\n")
-		return
-	}
+func initK8sClient() {
+	By("initializing Kubernetes client for the e2e cluster")
+	cfg, err := ctrl.GetConfig()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load kubeconfig")
 
-	By("uninstalling Kueue CRDs")
-	Expect(utils.UninstallKueueCRDs()).To(Succeed(), "Failed to uninstall Kueue CRDs")
+	scheme := runtime.NewScheme()
+	ExpectWithOffset(1, clientgoscheme.AddToScheme(scheme)).To(Succeed())
+	ExpectWithOffset(1, kueue.AddToScheme(scheme)).To(Succeed())
+
+	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to create Kubernetes client")
+}
+
+// waitForKueueAvailability waits until the Kueue controller manager pods, webhook
+// EndpointSlices, and webhook serving path are ready, matching upstream Kueue e2e checks.
+func waitForKueueAvailability(ctx context.Context) {
+	const (
+		kueueNamespace          = "kueue-system"
+		kueueDeploymentName     = "kueue-controller-manager"
+		kueueWebhookServiceName = "kueue-webhook-service"
+		kueueReadyTimeout       = 5 * time.Minute
+		kueueReadyPollInterval  = time.Second
+	)
+
+	GinkgoHelper()
+	key := types.NamespacedName{Namespace: kueueNamespace, Name: kueueDeploymentName}
+
+	By(fmt.Sprintf("waiting for ready Kueue pods and webhook endpoints: %q", key))
+	Eventually(func(g Gomega) {
+		deployment := &appsv1.Deployment{}
+		g.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+		desiredReplicas := int32(1)
+		if deployment.Spec.Replicas != nil {
+			desiredReplicas = *deployment.Spec.Replicas
+		}
+		g.Expect(desiredReplicas).To(BeNumerically(">", 0))
+		g.Expect(deployment.Status.AvailableReplicas).To(Equal(desiredReplicas))
+
+		selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		pods := &corev1.PodList{}
+		g.Expect(k8sClient.List(ctx, pods,
+			client.InNamespace(key.Namespace),
+			client.MatchingLabelsSelector{Selector: selector},
+		)).To(Succeed())
+
+		readyPodIPs := sets.New[string]()
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if isPodReady(pod) && pod.DeletionTimestamp == nil && pod.Status.PodIP != "" {
+				readyPodIPs.Insert(pod.Status.PodIP)
+			}
+		}
+		g.Expect(readyPodIPs).To(HaveLen(int(desiredReplicas)))
+
+		endpointSlices := &discoveryv1.EndpointSliceList{}
+		g.Expect(k8sClient.List(ctx, endpointSlices,
+			client.InNamespace(key.Namespace),
+			client.MatchingLabels{discoveryv1.LabelServiceName: kueueWebhookServiceName},
+		)).To(Succeed())
+
+		endpointIPs := sets.New[string]()
+		for i := range endpointSlices.Items {
+			for j := range endpointSlices.Items[i].Endpoints {
+				ep := &endpointSlices.Items[i].Endpoints[j]
+				if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+					endpointIPs.Insert(ep.Addresses...)
+				}
+			}
+		}
+		g.Expect(endpointIPs).To(Equal(readyPodIPs))
+	}, kueueReadyTimeout, kueueReadyPollInterval).WithContext(ctx).Should(Succeed())
+
+	By("probing the Kueue webhook data path")
+	Eventually(func(g Gomega) {
+		probeRF := &kueue.ResourceFlavor{
+			GenerateName: "webhook-probe-",
+		}
+		g.Expect(k8sClient.Create(ctx, probeRF, client.DryRunAll)).To(Succeed())
+	}, kueueReadyTimeout, kueueReadyPollInterval).WithContext(ctx).Should(Succeed())
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for i := range pod.Status.Conditions {
+		if pod.Status.Conditions[i].Type == corev1.PodReady {
+			return pod.Status.Conditions[i].Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
