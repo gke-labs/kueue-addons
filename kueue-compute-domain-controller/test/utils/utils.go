@@ -19,6 +19,7 @@ package utils
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -27,6 +28,9 @@ import (
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2" // nolint:revive,staticcheck
+	"github.com/onsi/gomega"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -65,6 +69,35 @@ func KubectlDelete(args ...string) error {
 	cmd := exec.Command("kubectl", append([]string{"delete", "--ignore-not-found=true"}, args...)...)
 	_, err := Run(cmd)
 	return err
+}
+
+type objAsPtr[T any] interface {
+	client.Object
+	*T
+}
+
+// ExpectObjectToBeDeleted optionally deletes o and waits until the API server
+// returns NotFound for it, using Gomega's configured default Eventually timeout
+// and polling interval.
+func ExpectObjectToBeDeleted[PtrT objAsPtr[T], T any](
+	ctx context.Context,
+	c client.Client,
+	o PtrT,
+	deleteNow bool,
+) {
+	GinkgoHelper()
+	if o == nil {
+		return
+	}
+	if deleteNow {
+		gomega.Expect(client.IgnoreNotFound(c.Delete(ctx, o))).To(gomega.Succeed())
+	}
+	key := client.ObjectKeyFromObject(o)
+	gomega.Eventually(func(g gomega.Gomega) {
+		newObj := PtrT(new(T))
+		err := c.Get(ctx, key, newObj)
+		g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "expected %T %s to be deleted, got err: %v", o, key, err)
+	}).WithContext(ctx).Should(gomega.Succeed())
 }
 
 // UninstallCertManager uninstalls the cert manager

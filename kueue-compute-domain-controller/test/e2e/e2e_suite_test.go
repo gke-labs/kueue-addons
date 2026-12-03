@@ -20,14 +20,22 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,10 +65,11 @@ func TestE2E(t *testing.T) {
 	RunSpecs(t, "e2e suite")
 }
 
-var _ = BeforeSuite(func() {
+var _ = BeforeSuite(func(ctx SpecContext) {
 	configureKubectlKubeRC()
 	verifyClusterPrerequisites()
 	initK8sClient()
+	waitForKueueAvailability(ctx)
 
 	By("building the manager image")
 	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
@@ -149,4 +158,83 @@ func initK8sClient() {
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to create Kubernetes client")
+}
+
+// waitForKueueAvailability waits until the Kueue controller manager pods, webhook
+// EndpointSlices, and webhook serving path are ready, matching upstream Kueue e2e checks.
+func waitForKueueAvailability(ctx context.Context) {
+	const (
+		kueueNamespace          = "kueue-system"
+		kueueDeploymentName     = "kueue-controller-manager"
+		kueueWebhookServiceName = "kueue-webhook-service"
+		kueueReadyTimeout       = 5 * time.Minute
+		kueueReadyPollInterval  = time.Second
+	)
+
+	GinkgoHelper()
+	key := types.NamespacedName{Namespace: kueueNamespace, Name: kueueDeploymentName}
+
+	By(fmt.Sprintf("waiting for ready Kueue pods and webhook endpoints: %q", key))
+	Eventually(func(g Gomega) {
+		deployment := &appsv1.Deployment{}
+		g.Expect(k8sClient.Get(ctx, key, deployment)).To(Succeed())
+		desiredReplicas := int32(1)
+		if deployment.Spec.Replicas != nil {
+			desiredReplicas = *deployment.Spec.Replicas
+		}
+		g.Expect(desiredReplicas).To(BeNumerically(">", 0))
+		g.Expect(deployment.Status.AvailableReplicas).To(Equal(desiredReplicas))
+
+		selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		pods := &corev1.PodList{}
+		g.Expect(k8sClient.List(ctx, pods,
+			client.InNamespace(key.Namespace),
+			client.MatchingLabelsSelector{Selector: selector},
+		)).To(Succeed())
+
+		readyPodIPs := sets.New[string]()
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if isPodReady(pod) && pod.DeletionTimestamp == nil && pod.Status.PodIP != "" {
+				readyPodIPs.Insert(pod.Status.PodIP)
+			}
+		}
+		g.Expect(readyPodIPs).To(HaveLen(int(desiredReplicas)))
+
+		endpointSlices := &discoveryv1.EndpointSliceList{}
+		g.Expect(k8sClient.List(ctx, endpointSlices,
+			client.InNamespace(key.Namespace),
+			client.MatchingLabels{discoveryv1.LabelServiceName: kueueWebhookServiceName},
+		)).To(Succeed())
+
+		endpointIPs := sets.New[string]()
+		for i := range endpointSlices.Items {
+			for j := range endpointSlices.Items[i].Endpoints {
+				ep := &endpointSlices.Items[i].Endpoints[j]
+				if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+					endpointIPs.Insert(ep.Addresses...)
+				}
+			}
+		}
+		g.Expect(endpointIPs).To(Equal(readyPodIPs))
+	}, kueueReadyTimeout, kueueReadyPollInterval).WithContext(ctx).Should(Succeed())
+
+	By("probing the Kueue webhook data path")
+	Eventually(func(g Gomega) {
+		probeRF := &kueue.ResourceFlavor{
+			GenerateName: "webhook-probe-",
+		}
+		g.Expect(k8sClient.Create(ctx, probeRF, client.DryRunAll)).To(Succeed())
+	}, kueueReadyTimeout, kueueReadyPollInterval).WithContext(ctx).Should(Succeed())
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for i := range pod.Status.Conditions {
+		if pod.Status.Conditions[i].Type == corev1.PodReady {
+			return pod.Status.Conditions[i].Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }

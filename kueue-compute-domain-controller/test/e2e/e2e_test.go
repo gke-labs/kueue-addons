@@ -297,7 +297,7 @@ var _ = Describe("Manager", Ordered, func() {
 				Obj()
 			Expect(k8sClient.Create(ctx, ac)).To(Succeed())
 			DeferCleanup(func(ctx SpecContext) {
-				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ac))).To(Succeed())
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
 			})
 
 			By("verifying Active becomes True")
