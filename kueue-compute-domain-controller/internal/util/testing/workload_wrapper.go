@@ -156,9 +156,16 @@ func MakeAdmission(cq kueue.ClusterQueueReference) *AdmissionWrapper {
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *AdmissionWrapper) Clone() *AdmissionWrapper {
+	return &AdmissionWrapper{
+		Admission: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying Admission object.
 func (w *AdmissionWrapper) Obj() *kueue.Admission {
-	return w.DeepCopy()
+	return &w.Admission
 }
 
 // PodSet appends a PodSetAssignment with the given name and admitted pod count.
@@ -183,9 +190,16 @@ func MakeAdmissionCheckState(name kueue.AdmissionCheckReference) *AdmissionCheck
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *AdmissionCheckStateWrapper) Clone() *AdmissionCheckStateWrapper {
+	return &AdmissionCheckStateWrapper{
+		AdmissionCheckState: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying AdmissionCheckState value.
 func (w *AdmissionCheckStateWrapper) Obj() kueue.AdmissionCheckState {
-	return *w.DeepCopy()
+	return w.AdmissionCheckState
 }
 
 // Message sets the AdmissionCheckState message.
@@ -213,9 +227,16 @@ func MakePodSet(name kueue.PodSetReference, count int32) *PodSetWrapper {
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *PodSetWrapper) Clone() *PodSetWrapper {
+	return &PodSetWrapper{
+		PodSet: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying PodSet value.
 func (w *PodSetWrapper) Obj() kueue.PodSet {
-	return *w.DeepCopy()
+	return w.PodSet
 }
 
 // Container appends a regular container with the given resource requests and limits.

@@ -35,9 +35,16 @@ func MakeResourceFlavor(name string) *ResourceFlavorWrapper {
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *ResourceFlavorWrapper) Clone() *ResourceFlavorWrapper {
+	return &ResourceFlavorWrapper{
+		ResourceFlavor: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying ResourceFlavor object.
 func (w *ResourceFlavorWrapper) Obj() *kueue.ResourceFlavor {
-	return w.DeepCopy()
+	return &w.ResourceFlavor
 }
 
 // FlavorQuotasWrapper wraps a kueue.FlavorQuotas for constructing ClusterQueue resource groups.
@@ -52,9 +59,16 @@ func MakeFlavorQuotas(name kueue.ResourceFlavorReference) *FlavorQuotasWrapper {
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *FlavorQuotasWrapper) Clone() *FlavorQuotasWrapper {
+	return &FlavorQuotasWrapper{
+		FlavorQuotas: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying FlavorQuotas value.
 func (w *FlavorQuotasWrapper) Obj() kueue.FlavorQuotas {
-	return *w.DeepCopy()
+	return w.FlavorQuotas
 }
 
 // Resource appends a resource nominal quota entry.
@@ -81,9 +95,16 @@ func MakeClusterQueue(name string) *ClusterQueueWrapper {
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *ClusterQueueWrapper) Clone() *ClusterQueueWrapper {
+	return &ClusterQueueWrapper{
+		ClusterQueue: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying ClusterQueue object.
 func (w *ClusterQueueWrapper) Obj() *kueue.ClusterQueue {
-	return w.DeepCopy()
+	return &w.ClusterQueue
 }
 
 // ResourceGroup appends a ResourceGroup covering the resources declared on the first FlavorQuotas entry.
@@ -125,9 +146,16 @@ func MakeLocalQueue(name, namespace string) *LocalQueueWrapper {
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *LocalQueueWrapper) Clone() *LocalQueueWrapper {
+	return &LocalQueueWrapper{
+		LocalQueue: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying LocalQueue object.
 func (w *LocalQueueWrapper) Obj() *kueue.LocalQueue {
-	return w.DeepCopy()
+	return &w.LocalQueue
 }
 
 // ClusterQueue sets spec.clusterQueue.

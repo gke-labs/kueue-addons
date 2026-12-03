@@ -43,9 +43,16 @@ func MakeJob(name, namespace string) *JobWrapper {
 	}
 }
 
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *JobWrapper) Clone() *JobWrapper {
+	return &JobWrapper{
+		Job: *w.DeepCopy(),
+	}
+}
+
 // Obj returns the underlying Job object.
 func (w *JobWrapper) Obj() *batchv1.Job {
-	return w.DeepCopy()
+	return &w.Job
 }
 
 // Queue sets the Kueue LocalQueue label on the Job.
