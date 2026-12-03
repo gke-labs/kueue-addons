@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -31,9 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueueac "sigs.k8s.io/kueue/client-go/applyconfiguration/kueue/v1beta2"
@@ -277,63 +274,14 @@ func TestAdmissionCheckReconciler(t *testing.T) {
 				t.Fatalf("failed to add kueue scheme: %v", err)
 			}
 
-			var (
-				applyCount          int
-				gotFieldOwner       string
-				gotForce            bool
-				gotAppliedCondCount int
-				gotAppliedHasSpec   bool
-				unexpectedCall      string
-			)
+			recorder := &utiltesting.StatusApplyRecorder[*kueueac.AdmissionCheckApplyConfiguration]{
+				ApplyErr: tc.applyErr,
+			}
 
 			builder := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithStatusSubresource(&kueue.AdmissionCheck{}).
-				WithInterceptorFuncs(interceptor.Funcs{
-					SubResourceApply: func(
-						ctx context.Context,
-						c client.Client,
-						subResourceName string,
-						obj runtime.ApplyConfiguration,
-						opts ...client.SubResourceApplyOption,
-					) error {
-						applyCount++
-						applyOpts := (&client.SubResourceApplyOptions{}).ApplyOpts(opts)
-						gotFieldOwner = applyOpts.FieldManager
-						gotForce = applyOpts.Force != nil && *applyOpts.Force
-						if acCfg, ok := obj.(*kueueac.AdmissionCheckApplyConfiguration); ok {
-							gotAppliedHasSpec = acCfg.Spec != nil
-							if acCfg.Status != nil {
-								gotAppliedCondCount = len(acCfg.Status.Conditions)
-							}
-						}
-						if tc.applyErr != nil {
-							return tc.applyErr
-						}
-						return c.SubResource(subResourceName).Apply(ctx, obj, opts...)
-					},
-					SubResourceUpdate: func(
-						_ context.Context,
-						_ client.Client,
-						_ string,
-						_ client.Object,
-						_ ...client.SubResourceUpdateOption,
-					) error {
-						unexpectedCall = "SubResourceUpdate"
-						return errors.New("unexpected SubResourceUpdate call")
-					},
-					SubResourcePatch: func(
-						_ context.Context,
-						_ client.Client,
-						_ string,
-						_ client.Object,
-						_ client.Patch,
-						_ ...client.SubResourcePatchOption,
-					) error {
-						unexpectedCall = "SubResourcePatch"
-						return errors.New("unexpected SubResourcePatch call")
-					},
-				})
+				WithInterceptorFuncs(recorder.InterceptorFuncs())
 
 			if tc.admissionCheck != nil {
 				builder = builder.WithObjects(tc.admissionCheck)
@@ -352,24 +300,27 @@ func TestAdmissionCheckReconciler(t *testing.T) {
 			if diff := cmp.Diff(ctrl.Result{}, gotResult); diff != "" {
 				t.Errorf("unexpected Reconcile() result (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff("", unexpectedCall); diff != "" {
+			if diff := cmp.Diff("", recorder.UnexpectedWriteOp); diff != "" {
 				t.Errorf("unexpected write verb (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(tc.wantApplyCount, applyCount); diff != "" {
+			if diff := cmp.Diff(tc.wantApplyCount, recorder.ApplyCount); diff != "" {
 				t.Errorf("unexpected status apply count (-want,+got):\n%s", diff)
 			}
 
 			if tc.wantApplyCount > 0 {
-				if diff := cmp.Diff(constants.ControllerName, gotFieldOwner); diff != "" {
+				if diff := cmp.Diff(constants.ControllerName, recorder.FieldOwner); diff != "" {
 					t.Errorf("unexpected SSA field manager (-want,+got):\n%s", diff)
 				}
-				if !gotForce {
+				if !recorder.Force {
 					t.Errorf("expected ForceOwnership to be set on SSA status apply")
 				}
-				if diff := cmp.Diff(1, gotAppliedCondCount); diff != "" {
+				if recorder.LastApplied == nil || recorder.LastApplied.Status == nil {
+					t.Fatalf("expected AdmissionCheckApplyConfiguration with Status")
+				}
+				if diff := cmp.Diff(1, len(recorder.LastApplied.Status.Conditions)); diff != "" {
 					t.Errorf("expected SSA payload to contain only the Active condition (-want,+got):\n%s", diff)
 				}
-				if gotAppliedHasSpec {
+				if recorder.LastApplied.Spec != nil {
 					t.Errorf("expected SSA status apply payload to omit spec")
 				}
 			}
