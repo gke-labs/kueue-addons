@@ -26,6 +26,8 @@ import (
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 )
 
+const defaultComputeDomainDeviceClassName = "compute-domain-default-channel.nvidia.com"
+
 // ResourceClaimTemplateWrapper wraps a resourcev1.ResourceClaimTemplate for constructing test fixtures.
 type ResourceClaimTemplateWrapper struct {
 	resourcev1.ResourceClaimTemplate
@@ -43,7 +45,7 @@ func MakeResourceClaimTemplate(name, namespace string) *ResourceClaimTemplateWra
 						{
 							Name: "channel",
 							Exactly: &resourcev1.ExactDeviceRequest{
-								DeviceClassName: "compute-domain-channel.nvidia.com",
+								DeviceClassName: defaultComputeDomainDeviceClassName,
 							},
 						},
 					},
