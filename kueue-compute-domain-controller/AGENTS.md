@@ -47,13 +47,14 @@ Follow the [Kubernetes AI Tool Usage Policy](https://www.kubernetes.dev/docs/gui
 Follow upstream Kueue's conventions so code stays consistent and remains easy to upstream:
 
 - [Kueue Coding Guidelines](https://github.com/kubernetes-sigs/kueue/blob/main/site/content/en/community/contribution_guidelines/coding_guidelines.md)
+- [Kueue Logging Policy](https://github.com/kubernetes-sigs/kueue/blob/main/site/content/en/community/contribution_guidelines/logging_policy.md)
 - [Kueue Writing Tests](https://github.com/kubernetes-sigs/kueue/blob/main/site/content/en/community/contribution_guidelines/writing_tests.md)
 
 Key rules for Go code in this project:
 
 - **Controllers:** Implement `reconcile.Reconciler` with injected dependencies, verify interface compliance (`var _ reconcile.Reconciler = (*MyReconciler)(nil)`), prefer functional options, and use typed predicates/event handlers where available.
 - **Reconcile & errors:** Use `client.IgnoreNotFound(err)` for deleted objects, wrap errors with `%w`, check error types with `errors.Is`/`errors.As` and `apierrors.IsNotFound`/`IsConflict`, and avoid retrying unretryable errors.
-- **Logging:** Obtain the logger via `ctrl.LoggerFrom(ctx)` and log with structured key-value pairs; do not log full objects or secrets.
+- **Logging:** Follow the Kueue Logging Policy: obtain the logger via `ctrl.LoggerFrom(ctx)`, use lowerCamelCase structured key-value pairs, log per-object reconcile/decision/write outcomes at `V(3)` (details at `V(4+)`), emit Events after confirmed writes, and never log full objects or secrets.
 - **Copyright headers:** New Google-authored source files must use the Apache-2.0 header in `hack/boilerplate.go.txt` (`Copyright 2026 Google LLC`, no trailing period). Preserve existing third-party copyright notices.
 - **Unit tests:** Use Go's `testing` package with map-based table-driven tests (`map[string]struct{...}`), `google/go-cmp` (`cmp.Diff` with `(-want,+got)`), and fixture builder wrappers with `.Clone()`. Avoid assertion libraries and local closure helpers (keep test steps DAMP and inline).
 - **Integration & E2E tests:** Use Ginkgo/Gomega with `envtest` or Kind, rely on event handlers rather than calling `Reconcile` directly, and use `Eventually`/`Consistently` instead of fixed sleeps.
