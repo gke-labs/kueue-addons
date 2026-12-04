@@ -132,6 +132,18 @@ func (w *WorkloadWrapper) EvictedAt(t time.Time) *WorkloadWrapper {
 	return w
 }
 
+// FinishedAt marks the Workload Finished=True at t.
+func (w *WorkloadWrapper) FinishedAt(t time.Time) *WorkloadWrapper {
+	apimeta.SetStatusCondition(&w.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadFinished,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Succeeded",
+		Message:            "Finished",
+		LastTransitionTime: metav1.NewTime(t),
+	})
+	return w
+}
+
 // Admission sets status.admission.
 func (w *WorkloadWrapper) Admission(admission *kueue.Admission) *WorkloadWrapper {
 	w.Status.Admission = admission
@@ -185,8 +197,10 @@ type AdmissionCheckStateWrapper struct {
 // MakeAdmissionCheckState returns a new AdmissionCheckStateWrapper with Pending state by default.
 func MakeAdmissionCheckState(name kueue.AdmissionCheckReference) *AdmissionCheckStateWrapper {
 	return &AdmissionCheckStateWrapper{
-		Name:  name,
-		State: kueue.CheckStatePending,
+		AdmissionCheckState: kueue.AdmissionCheckState{
+			Name:  name,
+			State: kueue.CheckStatePending,
+		},
 	}
 }
 
@@ -200,6 +214,18 @@ func (w *AdmissionCheckStateWrapper) Clone() *AdmissionCheckStateWrapper {
 // Obj returns the underlying AdmissionCheckState value.
 func (w *AdmissionCheckStateWrapper) Obj() kueue.AdmissionCheckState {
 	return w.AdmissionCheckState
+}
+
+// State sets the AdmissionCheckState state.
+func (w *AdmissionCheckStateWrapper) State(state kueue.CheckState) *AdmissionCheckStateWrapper {
+	w.AdmissionCheckState.State = state
+	return w
+}
+
+// PodSetUpdates sets the AdmissionCheckState podSetUpdates.
+func (w *AdmissionCheckStateWrapper) PodSetUpdates(updates ...kueue.PodSetUpdate) *AdmissionCheckStateWrapper {
+	w.AdmissionCheckState.PodSetUpdates = updates
+	return w
 }
 
 // Message sets the AdmissionCheckState message.

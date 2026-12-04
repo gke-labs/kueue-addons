@@ -19,28 +19,37 @@ package controller_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
 )
 
+const integrationTeardownTimeout = 2 * time.Second
+
 var (
-	k8sClient client.Client
-	testEnv   *envtest.Environment
-	cancelMgr context.CancelFunc
-	mgrDone   chan struct{}
+	restCfg    *rest.Config
+	testScheme *runtime.Scheme
+	k8sClient  client.Client
+	mgrClient  client.Client
+	testEnv    *envtest.Environment
+	cancelMgr  context.CancelFunc
+	mgrDone    chan struct{}
 )
 
 func TestControllerIntegration(t *testing.T) {
@@ -53,33 +62,48 @@ var _ = ginkgo.BeforeSuite(func() {
 
 	kueueCRDDir, err := utils.KueueCRDDir()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	computeDomainCRDDir, err := utils.ComputeDomainCRDDir()
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{kueueCRDDir},
+		CRDDirectoryPaths:     []string{kueueCRDDir, computeDomainCRDDir},
 		ErrorIfCRDPathMissing: true,
 	}
 
-	cfg, err := testEnv.Start()
+	restCfg, err = testEnv.Start()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	gomega.Expect(cfg).NotTo(gomega.BeNil())
+	gomega.Expect(restCfg).NotTo(gomega.BeNil())
 
-	scheme := runtime.NewScheme()
-	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())
-	gomega.Expect(kueue.AddToScheme(scheme)).To(gomega.Succeed())
+	testScheme = runtime.NewScheme()
+	gomega.Expect(clientgoscheme.AddToScheme(testScheme)).To(gomega.Succeed())
+	gomega.Expect(kueue.AddToScheme(testScheme)).To(gomega.Succeed())
+	gomega.Expect(nvv1beta1.AddToScheme(testScheme)).To(gomega.Succeed())
 
-	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	k8sClient, err = client.New(restCfg, client.Options{Scheme: testScheme})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:  scheme,
+	cacheOpts, err := controller.CleanupCacheOptions(0)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+		Scheme:  testScheme,
+		Cache:   cacheOpts,
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	gomega.Expect(controller.NewAdmissionCheckReconciler(mgr.GetClient()).SetupWithManager(mgr)).To(gomega.Succeed())
+	mgrClient = mgr.GetClient()
 
 	var mgrCtx context.Context
 	mgrCtx, cancelMgr = context.WithCancel(context.Background())
+
+	gomega.Expect(controller.SetupCleanupIndexes(mgrCtx, mgr.GetFieldIndexer())).To(gomega.Succeed())
+	gomega.Expect(controller.NewAdmissionCheckReconciler(mgr.GetClient()).SetupWithManager(mgr)).To(gomega.Succeed())
+	gomega.Expect(controller.NewCleanupReconciler(
+		mgr.GetClient(),
+		controller.WithTeardownTimeout(integrationTeardownTimeout),
+		controller.WithEventRecorder(mgr.GetEventRecorder(constants.ControllerName)),
+	).SetupWithManager(mgr)).To(gomega.Succeed())
+
 	mgrDone = make(chan struct{})
 	go func() {
 		defer ginkgo.GinkgoRecover()
