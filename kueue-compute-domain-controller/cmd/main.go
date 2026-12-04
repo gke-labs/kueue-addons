@@ -35,9 +35,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/config"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
@@ -50,6 +52,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(kueue.AddToScheme(scheme))
+	utilruntime.Must(nvv1beta1.AddToScheme(scheme))
 
 	// +kubebuilder:scaffold:scheme
 }
@@ -102,6 +105,7 @@ func main() {
 		"Loaded controller configuration",
 		"managedResources", sets.List(cfg.ManagedResources),
 		"teardownTimeout", cfg.TeardownTimeout,
+		"cleanupResyncPeriod", cfg.CleanupResyncPeriod,
 	)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -172,8 +176,15 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
+	cacheOpts, err := controller.CleanupCacheOptions(cfg.CleanupResyncPeriod)
+	if err != nil {
+		setupLog.Error(err, "Failed to build cache options")
+		os.Exit(1)
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  cacheOpts,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
@@ -196,8 +207,23 @@ func main() {
 		os.Exit(1)
 	}
 
+	ctx := ctrl.SetupSignalHandler()
+
+	if err := controller.SetupCleanupIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
+		setupLog.Error(err, "Failed to set up field indexes")
+		os.Exit(1)
+	}
+
 	if err := controller.NewAdmissionCheckReconciler(mgr.GetClient()).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "AdmissionCheck")
+		os.Exit(1)
+	}
+	if err := controller.NewCleanupReconciler(
+		mgr.GetClient(),
+		controller.WithTeardownTimeout(cfg.TeardownTimeout),
+		controller.WithEventRecorder(mgr.GetEventRecorder(constants.ControllerName)),
+	).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "Cleanup")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
@@ -212,7 +238,7 @@ func main() {
 	}
 
 	setupLog.Info("Starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}

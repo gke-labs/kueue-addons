@@ -197,6 +197,21 @@ func KueueCRDDir() (string, error) {
 	return filepath.Join(moduleDir, "config", "components", "crd", "bases"), nil
 }
 
+// ComputeDomainCRDDir returns the path to the ComputeDomain CRD directory inside
+// the go.mod-pinned sigs.k8s.io/dra-driver-nvidia-gpu module.
+func ComputeDomainCRDDir() (string, error) {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/dra-driver-nvidia-gpu").Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve sigs.k8s.io/dra-driver-nvidia-gpu module directory: %w", err)
+	}
+	moduleDir := strings.TrimSpace(string(out))
+	if moduleDir == "" {
+		return "", errors.New("sigs.k8s.io/dra-driver-nvidia-gpu is not in the Go module cache; " +
+			"run 'go mod download sigs.k8s.io/dra-driver-nvidia-gpu'")
+	}
+	return filepath.Join(moduleDir, "deployments", "helm", "dra-driver-nvidia-gpu", "crds"), nil
+}
+
 // LoadImageToKindClusterWithName loads a local docker image to the kind cluster
 func LoadImageToKindClusterWithName(name string) error {
 	cluster := defaultKindCluster

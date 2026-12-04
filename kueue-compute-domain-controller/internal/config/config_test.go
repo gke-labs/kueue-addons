@@ -31,14 +31,16 @@ import (
 
 func TestConfigFlagsAndValidate(t *testing.T) {
 	testCases := map[string]struct {
-		args                []string
-		wantManaged         sets.Set[corev1.ResourceName]
-		wantTeardownTimeout time.Duration
-		wantErrs            []error
+		args                    []string
+		wantManaged             sets.Set[corev1.ResourceName]
+		wantTeardownTimeout     time.Duration
+		wantCleanupResyncPeriod time.Duration
+		wantErrs                []error
 	}{
 		"defaults": {
-			wantManaged:         sets.New[corev1.ResourceName]("nvidia.com/gpu"),
-			wantTeardownTimeout: 5 * time.Minute,
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
 		},
 		"multiple unique resources with surrounding whitespace": {
 			args: []string{
@@ -49,7 +51,8 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 				"nvidia.com/mig-1g.24gb",
 				"example.com/gpu_0",
 			),
-			wantTeardownTimeout: 5 * time.Minute,
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
 		},
 		"maximum 8 unique resources": {
 			args: []string{
@@ -59,17 +62,32 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 				"a.io/r1", "a.io/r2", "a.io/r3", "a.io/r4",
 				"a.io/r5", "a.io/r6", "a.io/r7", "a.io/r8",
 			),
-			wantTeardownTimeout: 5 * time.Minute,
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
 		},
 		"teardown timeout zero disables active pod wait": {
-			args:                []string{"--teardown-timeout=0s"},
-			wantManaged:         sets.New[corev1.ResourceName]("nvidia.com/gpu"),
-			wantTeardownTimeout: 0,
+			args:                    []string{"--teardown-timeout=0s"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     0,
+			wantCleanupResyncPeriod: 10 * time.Minute,
 		},
 		"teardown timeout at upper bound 1h": {
-			args:                []string{"--teardown-timeout=1h"},
-			wantManaged:         sets.New[corev1.ResourceName]("nvidia.com/gpu"),
-			wantTeardownTimeout: time.Hour,
+			args:                    []string{"--teardown-timeout=1h"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     time.Hour,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+		},
+		"cleanup resync period at lower bound 1m": {
+			args:                    []string{"--cleanup-resync-period=1m"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: time.Minute,
+		},
+		"cleanup resync period at upper bound 24h": {
+			args:                    []string{"--cleanup-resync-period=24h"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 24 * time.Hour,
 		},
 		"empty managed resources": {
 			args:     []string{"--managed-resources="},
@@ -155,9 +173,21 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			args:     []string{"--teardown-timeout=1h1s"},
 			wantErrs: []error{errInvalidTeardownTimeout},
 		},
-		"both flags invalid": {
-			args:     []string{"--managed-resources=", "--teardown-timeout=2h"},
-			wantErrs: []error{errInvalidManagedResources, errInvalidTeardownTimeout},
+		"cleanup resync period below 1m": {
+			args:     []string{"--cleanup-resync-period=59s"},
+			wantErrs: []error{errInvalidCleanupResyncPeriod},
+		},
+		"cleanup resync period zero": {
+			args:     []string{"--cleanup-resync-period=0s"},
+			wantErrs: []error{errInvalidCleanupResyncPeriod},
+		},
+		"cleanup resync period above 24h": {
+			args:     []string{"--cleanup-resync-period=24h1s"},
+			wantErrs: []error{errInvalidCleanupResyncPeriod},
+		},
+		"all flags invalid": {
+			args:     []string{"--managed-resources=", "--teardown-timeout=2h", "--cleanup-resync-period=10s"},
+			wantErrs: []error{errInvalidManagedResources, errInvalidTeardownTimeout, errInvalidCleanupResyncPeriod},
 		},
 	}
 
@@ -193,6 +223,9 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantTeardownTimeout, cfg.TeardownTimeout); diff != "" {
 				t.Errorf("unexpected TeardownTimeout (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantCleanupResyncPeriod, cfg.CleanupResyncPeriod); diff != "" {
+				t.Errorf("unexpected CleanupResyncPeriod (-want,+got):\n%s", diff)
 			}
 		})
 	}
