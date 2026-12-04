@@ -1,0 +1,116 @@
+/*
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package testing
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+// StatusApplyRecorder intercepts fake client write verbs to enforce SSA-only status writes
+// and capture the typed ApplyConfiguration payload for assertions.
+type StatusApplyRecorder[T runtime.ApplyConfiguration] struct {
+	ApplyErr          error
+	OnApply           func(T)
+	ApplyCount        int
+	FieldOwner        string
+	Force             bool
+	LastApplied       T
+	UnexpectedWriteOp string
+}
+
+// InterceptorFuncs returns controller-runtime fake client interceptors that reject non-SSA
+// writes and record each status ApplyConfiguration snapshot.
+func (r *StatusApplyRecorder[T]) InterceptorFuncs() interceptor.Funcs {
+	return interceptor.Funcs{
+		Update: func(
+			_ context.Context,
+			_ client.WithWatch,
+			_ client.Object,
+			_ ...client.UpdateOption,
+		) error {
+			r.UnexpectedWriteOp = "Update"
+			return errors.New("unexpected Update call")
+		},
+		SubResourceUpdate: func(
+			_ context.Context,
+			_ client.Client,
+			_ string,
+			_ client.Object,
+			_ ...client.SubResourceUpdateOption,
+		) error {
+			r.UnexpectedWriteOp = "SubResourceUpdate"
+			return errors.New("unexpected SubResourceUpdate call")
+		},
+		SubResourcePatch: func(
+			_ context.Context,
+			_ client.Client,
+			_ string,
+			_ client.Object,
+			_ client.Patch,
+			_ ...client.SubResourcePatchOption,
+		) error {
+			r.UnexpectedWriteOp = "SubResourcePatch"
+			return errors.New("unexpected SubResourcePatch call")
+		},
+		SubResourceApply: func(
+			ctx context.Context,
+			c client.Client,
+			subResourceName string,
+			obj runtime.ApplyConfiguration,
+			opts ...client.SubResourceApplyOption,
+		) error {
+			if subResourceName != "status" {
+				r.UnexpectedWriteOp = fmt.Sprintf("SubResourceApply(%s)", subResourceName)
+				return fmt.Errorf("unexpected SubResourceApply on subresource %q", subResourceName)
+			}
+			typed, ok := obj.(T)
+			if !ok {
+				r.UnexpectedWriteOp = fmt.Sprintf("SubResourceApply(%T)", obj)
+				return fmt.Errorf("unexpected ApplyConfiguration type %T", obj)
+			}
+			r.ApplyCount++
+			applyOpts := (&client.SubResourceApplyOptions{}).ApplyOpts(opts)
+			r.FieldOwner = applyOpts.FieldManager
+			r.Force = applyOpts.Force != nil && *applyOpts.Force
+			// Snapshot the outgoing ApplyConfiguration before fake.Client.Apply mutates
+			// the pointer in-place with the server response (spec and bumped resourceVersion).
+			data, err := json.Marshal(typed)
+			if err != nil {
+				return fmt.Errorf("marshaling ApplyConfiguration snapshot: %w", err)
+			}
+			var snapshot T
+			if err := json.Unmarshal(data, &snapshot); err != nil {
+				return fmt.Errorf("unmarshaling ApplyConfiguration snapshot: %w", err)
+			}
+			r.LastApplied = snapshot
+			if r.OnApply != nil {
+				r.OnApply(snapshot)
+			}
+			if r.ApplyErr != nil {
+				return r.ApplyErr
+			}
+			return c.SubResource(subResourceName).Apply(ctx, obj, opts...)
+		},
+	}
+}

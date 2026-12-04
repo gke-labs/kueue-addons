@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2" // nolint:revive,staticcheck
@@ -39,6 +40,9 @@ const (
 
 	kueueNamespace         = "kueue-system"
 	kueueManagerDeployment = "kueue-controller-manager"
+	computeDomainCRDName   = "computedomains.resource.nvidia.com"
+	kueueModulePath        = "sigs.k8s.io/kueue"
+	nvidiaDRAModulePath    = "sigs.k8s.io/dra-driver-nvidia-gpu"
 
 	defaultKindBinary  = "kind"
 	defaultKindCluster = "kind"
@@ -190,16 +194,44 @@ func IsKueueInstalled() (bool, error) {
 
 // KueueCRDDir returns the path to the CRD bases directory inside the go.mod-pinned sigs.k8s.io/kueue module.
 func KueueCRDDir() (string, error) {
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/kueue").Output()
+	dir, err := goModuleDir(kueueModulePath)
 	if err != nil {
-		return "", fmt.Errorf("failed to resolve sigs.k8s.io/kueue module directory: %w", err)
+		return "", err
 	}
-	moduleDir := strings.TrimSpace(string(out))
-	if moduleDir == "" {
+	return filepath.Join(dir, "config", "components", "crd", "bases"), nil
+}
+
+// IsComputeDomainCRDInstalled reports whether the NVIDIA ComputeDomain CRD is installed in the cluster.
+func IsComputeDomainCRDInstalled() (bool, error) {
+	cmd := exec.Command("kubectl", "get", "crds", "-o", "name")
+	output, err := Run(cmd)
+	if err != nil {
+		return false, err
+	}
+	want := "customresourcedefinition.apiextensions.k8s.io/" + computeDomainCRDName
+	return slices.Contains(GetNonEmptyLines(output), want), nil
+}
+
+// ComputeDomainCRDDir returns the path to the CRDs directory inside the go.mod-pinned dra-driver-nvidia-gpu module.
+func ComputeDomainCRDDir() (string, error) {
+	dir, err := goModuleDir(nvidiaDRAModulePath)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "deployments", "helm", "dra-driver-nvidia-gpu", "crds"), nil
+}
+
+func goModuleDir(module string) (string, error) {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", module).Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve %s module directory: %w", module, err)
+	}
+	dir := strings.TrimSpace(string(out))
+	if dir == "" {
 		// go list prints an empty directory when the module source is not in the module cache.
-		return "", errors.New("sigs.k8s.io/kueue is not in the Go module cache; run 'go mod download sigs.k8s.io/kueue'")
+		return "", fmt.Errorf("%s is not in the Go module cache; run 'go mod download %s'", module, module)
 	}
-	return filepath.Join(moduleDir, "config", "components", "crd", "bases"), nil
+	return dir, nil
 }
 
 // LoadImageToKindClusterWithName loads a local docker image to the kind cluster
