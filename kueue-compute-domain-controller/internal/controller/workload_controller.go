@@ -140,7 +140,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	ownedChecks, err := r.resolveOwnedChecks(ctx, wl)
+	ownedChecks, err := resolveOwnedChecks(ctx, r.client, wl)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -213,14 +213,15 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 }
 
-// resolveOwnedChecks returns the Workload's AdmissionCheckStates whose AdmissionCheck
-// is managed by this controller.
-func (r *WorkloadReconciler) resolveOwnedChecks(ctx context.Context, wl *kueue.Workload) ([]kueue.AdmissionCheckState, error) {
+// resolveOwnedChecks returns the AdmissionCheckState entries on wl whose AdmissionCheck
+// specifies this controller.
+// If an AdmissionCheck does not exist, resolveOwnedChecks skips it.
+func resolveOwnedChecks(ctx context.Context, c client.Client, wl *kueue.Workload) ([]kueue.AdmissionCheckState, error) {
 	var owned []kueue.AdmissionCheckState
 	for i := range wl.Status.AdmissionChecks {
 		checkState := wl.Status.AdmissionChecks[i]
 		ac := &kueue.AdmissionCheck{}
-		if err := r.client.Get(ctx, types.NamespacedName{Name: string(checkState.Name)}, ac); err != nil {
+		if err := c.Get(ctx, types.NamespacedName{Name: string(checkState.Name)}, ac); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}

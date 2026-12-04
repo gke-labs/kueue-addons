@@ -20,8 +20,10 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 )
@@ -29,6 +31,8 @@ import (
 const (
 	computeDomainWorkloadUIDIndexKey = "metadata.labels." + constants.WorkloadUIDLabel
 	computeDomainUIDIndexKey         = "metadata.uid"
+	workloadUIDIndexKey              = "metadata.uid"
+	activePodComputeDomainIndexKey   = "activePod." + constants.PodComputeDomainLabel
 )
 
 // SetupIndexers registers the field indexes required by the controllers.
@@ -48,6 +52,22 @@ func SetupIndexers(ctx context.Context, indexer client.FieldIndexer) error {
 		indexComputeDomainByUID,
 	); err != nil {
 		return fmt.Errorf("indexing ComputeDomain by UID: %w", err)
+	}
+	if err := indexer.IndexField(
+		ctx,
+		&kueue.Workload{},
+		workloadUIDIndexKey,
+		indexWorkloadByUID,
+	); err != nil {
+		return fmt.Errorf("indexing Workload by UID: %w", err)
+	}
+	if err := indexer.IndexField(
+		ctx,
+		&corev1.Pod{},
+		activePodComputeDomainIndexKey,
+		indexActivePodByComputeDomain,
+	); err != nil {
+		return fmt.Errorf("indexing active Pod by ComputeDomain name: %w", err)
 	}
 	return nil
 }
@@ -70,4 +90,23 @@ func indexComputeDomainByUID(obj client.Object) []string {
 		return nil
 	}
 	return []string{string(cd.UID)}
+}
+
+func indexWorkloadByUID(obj client.Object) []string {
+	if obj.GetUID() == "" {
+		return nil
+	}
+	return []string{string(obj.GetUID())}
+}
+
+func indexActivePodByComputeDomain(obj client.Object) []string {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || !isPodActive(pod) {
+		return nil
+	}
+	name := pod.Labels[constants.PodComputeDomainLabel]
+	if name == "" {
+		return nil
+	}
+	return []string{name}
 }

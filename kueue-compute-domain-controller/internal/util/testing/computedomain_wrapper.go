@@ -101,13 +101,18 @@ func (w *ComputeDomainWrapper) WorkloadUID(uid types.UID) *ComputeDomainWrapper 
 	return w
 }
 
-// Activated sets the activated annotation to the given Workload ResourceVersion.
-func (w *ComputeDomainWrapper) Activated(workloadRV string) *ComputeDomainWrapper {
+// Annotation sets a metadata annotation on the ComputeDomain.
+func (w *ComputeDomainWrapper) Annotation(key, value string) *ComputeDomainWrapper {
 	if w.Annotations == nil {
 		w.Annotations = make(map[string]string, 1)
 	}
-	w.Annotations[constants.ActivatedAnnotation] = workloadRV
+	w.Annotations[key] = value
 	return w
+}
+
+// Activated sets the activated annotation to the given Workload ResourceVersion.
+func (w *ComputeDomainWrapper) Activated(workloadRV string) *ComputeDomainWrapper {
+	return w.Annotation(constants.ActivatedAnnotation, workloadRV)
 }
 
 // OwnerWorkload sets a Workload controller OwnerReference (with BlockOwnerDeletion=false)

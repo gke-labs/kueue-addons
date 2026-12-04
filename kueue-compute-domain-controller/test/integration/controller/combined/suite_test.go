@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller_test
+package combined_test
 
 import (
 	"context"
@@ -41,18 +41,25 @@ import (
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
 )
 
-const integrationClaimTemplateTimeout = 2 * time.Second
+const (
+	eventuallyTimeout               = 10 * time.Second
+	consistentlyDuration            = 250 * time.Millisecond
+	pollInterval                    = 50 * time.Millisecond
+	integrationClaimTemplateTimeout = 2 * time.Second
+	integrationTeardownTimeout      = 2 * time.Second
+)
 
 var (
 	k8sClient client.Client
+	mgrClient client.Client
 	testEnv   *envtest.Environment
 	cancelMgr context.CancelFunc
 	mgrDone   chan struct{}
 )
 
-func TestControllerIntegration(t *testing.T) {
+func TestCombinedIntegration(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
-	ginkgo.RunSpecs(t, "Controller Integration Suite")
+	ginkgo.RunSpecs(t, "Combined Controller Integration Suite")
 }
 
 var _ = ginkgo.BeforeSuite(func() {
@@ -60,7 +67,6 @@ var _ = ginkgo.BeforeSuite(func() {
 
 	kueueCRDDir, err := utils.KueueCRDDir()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
 	computeDomainCRDDir, err := utils.ComputeDomainCRDDir()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -81,7 +87,7 @@ var _ = ginkgo.BeforeSuite(func() {
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-	cacheOpts, err := controller.CacheOptions()
+	cacheOpts, err := controller.CacheOptions(0)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -90,6 +96,7 @@ var _ = ginkgo.BeforeSuite(func() {
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	mgrClient = mgr.GetClient()
 
 	var mgrCtx context.Context
 	mgrCtx, cancelMgr = context.WithCancel(context.Background())
@@ -102,6 +109,11 @@ var _ = ginkgo.BeforeSuite(func() {
 		mgr.GetEventRecorder(constants.ControllerName),
 		sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 		controller.WithClaimTemplateTimeout(integrationClaimTemplateTimeout),
+	).SetupWithManager(mgr)).To(gomega.Succeed())
+	gomega.Expect(controller.NewCleanupReconciler(
+		mgr.GetClient(),
+		mgr.GetEventRecorder(constants.ControllerName),
+		controller.WithTeardownTimeout(integrationTeardownTimeout),
 	).SetupWithManager(mgr)).To(gomega.Succeed())
 
 	mgrDone = make(chan struct{})
