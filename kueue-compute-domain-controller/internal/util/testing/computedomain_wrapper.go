@@ -101,12 +101,12 @@ func (w *ComputeDomainWrapper) WorkloadUID(uid types.UID) *ComputeDomainWrapper 
 	return w
 }
 
-// Activated sets the activated="true" annotation.
-func (w *ComputeDomainWrapper) Activated() *ComputeDomainWrapper {
+// Activated sets the activated annotation to the given Workload ResourceVersion.
+func (w *ComputeDomainWrapper) Activated(workloadRV string) *ComputeDomainWrapper {
 	if w.Annotations == nil {
 		w.Annotations = make(map[string]string, 1)
 	}
-	w.Annotations[constants.ActivatedAnnotation] = constants.ActivatedAnnotationValue
+	w.Annotations[constants.ActivatedAnnotation] = workloadRV
 	return w
 }
 

@@ -394,7 +394,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated().Obj(),
+				baseCD.Clone().Activated("99").Obj(),
 			},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
@@ -405,7 +405,26 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated().Obj(),
+				baseCD.Clone().Activated("99").Obj(),
+			},
+			wantStatusApplyCount: 1,
+		},
+		"deleting ComputeDomain activated for current Workload ResourceVersion blocks new creation and keeps check Pending": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
+			},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            `Waiting for deleting ComputeDomain "` + testComputeDomainName + `" to finish`,
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
 			},
 			wantStatusApplyCount: 1,
 		},
@@ -563,7 +582,7 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated().Obj(),
+				baseCD.Clone().Activated("100").Obj(),
 			},
 			wantStatusApplyCount:  1,
 			wantAPIReaderGetCount: new(0),
@@ -691,12 +710,42 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated().Obj(),
+				baseCD.Clone().Activated("100").Obj(),
 			},
 			wantWriteOrder:        []string{testWriteOpPatchCD, testWriteOpApplyStatus},
 			wantStatusApplyCount:  1,
 			wantAPIReaderGetCount: new(0),
 			wantCDPatchHasRV:      true,
+			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
+		},
+		"ComputeDomain already activated for current Workload ResourceVersion resumes markCheckReady without re-patching": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStateReady,
+					LastTransitionTime: metav1.NewTime(now),
+					Message:            `ComputeDomain "` + testComputeDomainName + `" is ready`,
+					PodSetUpdates: []kueue.PodSetUpdate{
+						{
+							Name:        testWorkersPodSet,
+							Labels:      map[string]string{constants.PodComputeDomainLabel: testComputeDomainName},
+							Annotations: map[string]string{constants.PodContainersAnnotation: "trainer"},
+						},
+					},
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantWriteOrder:        []string{testWriteOpApplyStatus},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(0),
 			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
 		},
 		"ComputeDomain activation patch error skips Workload status apply": {
@@ -733,7 +782,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantErr:         errApplyConflict,
 			wantChecks:      []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated().Obj(),
+				baseCD.Clone().Activated("100").Obj(),
 			},
 			wantWriteOrder:       []string{testWriteOpPatchCD, testWriteOpApplyStatus},
 			wantStatusApplyCount: 1,
@@ -747,7 +796,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			statusApplyErr:  errWorkloadNotFound,
 			wantChecks:      []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated().Obj(),
+				baseCD.Clone().Activated("100").Obj(),
 			},
 			wantWriteOrder:       []string{testWriteOpPatchCD, testWriteOpApplyStatus},
 			wantStatusApplyCount: 1,
@@ -884,6 +933,9 @@ func (tr *reconcileWriteTracker) assertStatusApply(t *testing.T, tc workloadReco
 	var gotRV string
 	if applied.ObjectMetaApplyConfiguration != nil && applied.ResourceVersion != nil {
 		gotRV = *applied.ResourceVersion
+	}
+	if gotRV == "" {
+		t.Errorf("expected non-empty SSA resourceVersion")
 	}
 	if tc.workload != nil {
 		if diff := cmp.Diff(tc.workload.ResourceVersion, gotRV); diff != "" {
@@ -1197,13 +1249,19 @@ func TestComputeDomainPredicate(t *testing.T) {
 		"update adding activated annotation is ignored": {
 			eventKind: predicateEventUpdate,
 			oldObj:    managed.Clone().Obj(),
-			obj:       managed.Clone().Activated().Obj(),
+			obj:       managed.Clone().Activated("100").Obj(),
 			want:      false,
 		},
 		"update removing activated annotation triggers": {
 			eventKind: predicateEventUpdate,
-			oldObj:    managed.Clone().Activated().Obj(),
+			oldObj:    managed.Clone().Activated("100").Obj(),
 			obj:       managed.Clone().Obj(),
+			want:      true,
+		},
+		"update changing activated annotation value triggers": {
+			eventKind: predicateEventUpdate,
+			oldObj:    managed.Clone().Activated("100").Obj(),
+			obj:       managed.Clone().Activated("101").Obj(),
 			want:      true,
 		},
 		"update setting DeletionTimestamp triggers": {

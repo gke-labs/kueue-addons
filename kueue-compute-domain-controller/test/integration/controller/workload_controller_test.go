@@ -25,6 +25,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueac "sigs.k8s.io/kueue/client-go/applyconfiguration/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
@@ -159,22 +161,25 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("simulating dra-driver-nvidia-gpu creating the matching ResourceClaimTemplate")
+		wlBeforeActivation := &kueue.Workload{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wlBeforeActivation)).To(gomega.Succeed())
 		rct := utiltesting.MakeResourceClaimTemplate(createdCD.Name, ns.Name).
 			ComputeDomainUID(createdCD.UID).
 			WorkloadTarget().
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
 
-		ginkgo.By("verifying ComputeDomain is activated and Workload AdmissionCheck becomes Ready with PodSetUpdates")
+		ginkgo.By("verifying ComputeDomain is activated with Workload RV and AdmissionCheck becomes Ready")
 		gomega.Eventually(func(g gomega.Gomega) {
 			gotCD := &nvv1beta1.ComputeDomain{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)).To(gomega.Succeed())
 			g.Expect(gotCD.Annotations).To(
-				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, constants.ActivatedAnnotationValue),
+				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, wlBeforeActivation.ResourceVersion),
 			)
 
 			gotWL := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.ResourceVersion).NotTo(gomega.Equal(wlBeforeActivation.ResourceVersion))
 			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.BeComparableTo([]kueue.AdmissionCheckState{
 				{
 					Name:    managedCheckName,
@@ -262,7 +267,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		ginkgo.By("creating an activated stale ComputeDomain and clearing Evicted to simulate re-admission")
 		staleCD := utiltesting.MakeComputeDomain("evict-readmit-stale", ns.Name).
 			OwnerWorkload(wl).
-			Activated().
+			Activated("stale-rv").
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, staleCD)).To(gomega.Succeed())
 
@@ -518,5 +523,109 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 				gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, oldestCD.Name),
 			)
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("resumes Ready when ComputeDomain is activated for current Workload RV", func(ctx ginkgo.SpecContext) {
+		wl := utiltesting.MakeWorkload("resume-activated-wl", ns.Name).
+			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		now := time.Now()
+		wl = utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), now).
+			EvictedAt(now).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(now).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		// Create CD while the Workload is still Evicted so the controller does not create another one,
+		// then clear Evicted, stamp CD with the resulting Workload RV, and create the matching RCT.
+		wlNoQuota := &kueue.Workload{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wlNoQuota)).To(gomega.Succeed())
+		wlReadyToResume := utiltesting.FromWorkload(wlNoQuota).
+			RemoveCondition(kueue.WorkloadEvicted).
+			Obj()
+		resumedCD := utiltesting.MakeComputeDomain("resume-activated-cd", ns.Name).
+			OwnerWorkload(wlNoQuota).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, resumedCD)).To(gomega.Succeed())
+
+		gomega.Expect(k8sClient.Status().Update(ctx, wlReadyToResume)).To(gomega.Succeed())
+		currentRV := wlReadyToResume.ResourceVersion
+
+		cdPatchBase := resumedCD.DeepCopy()
+		resumedCD.Annotations = map[string]string{constants.ActivatedAnnotation: currentRV}
+		gomega.Expect(k8sClient.Patch(ctx, resumedCD, client.MergeFrom(cdPatchBase))).To(gomega.Succeed())
+
+		rct := utiltesting.MakeResourceClaimTemplate(resumedCD.Name, ns.Name).
+			ComputeDomainUID(resumedCD.UID).
+			WorkloadTarget().
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
+			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates).To(gomega.HaveLen(1))
+			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates[0].Labels).To(
+				gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, resumedCD.Name),
+			)
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		cdList := &nvv1beta1.ComputeDomainList{}
+		gomega.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+		gomega.Expect(cdList.Items).To(gomega.HaveLen(1))
+	})
+
+	ginkgo.It("rejects Workload status SSA with Conflict on stale ResourceVersion", func(ctx ginkgo.SpecContext) {
+		wl := utiltesting.MakeWorkload("ssa-stale-rv-wl", ns.Name).
+			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		now := time.Now()
+		wl = utiltesting.FromWorkload(wl).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(now).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+		staleRV := wl.ResourceVersion
+
+		// Bump Workload ResourceVersion via another status update.
+		wl = utiltesting.FromWorkload(wl).
+			AdmissionChecks(
+				utiltesting.MakeAdmissionCheckState(managedCheckName).
+					LastTransitionTime(now).
+					Message("updated concurrently").
+					Obj(),
+			).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+		gomega.Expect(wl.ResourceVersion).NotTo(gomega.Equal(staleRV))
+
+		// Verify the real apiserver rejects SSA Status().Apply carrying the stale ResourceVersion.
+		wlApply := kueueac.Workload(wl.Name, wl.Namespace).
+			WithResourceVersion(staleRV).
+			WithStatus(kueueac.WorkloadStatus().
+				WithAdmissionChecks(kueueac.AdmissionCheckState().
+					WithName(managedCheckName).
+					WithState(kueue.CheckStateReady).
+					WithLastTransitionTime(metav1.NewTime(now)).
+					WithMessage("stale apply should conflict")))
+		err := k8sClient.Status().Apply(
+			ctx,
+			wlApply,
+			client.FieldOwner(constants.ControllerName),
+			client.ForceOwnership,
+		)
+		gomega.Expect(apierrors.IsConflict(err)).To(gomega.BeTrue(), "expected Conflict error, got: %v", err)
+
+		gotWL := &kueue.Workload{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+		gomega.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+		gomega.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending))
+		gomega.Expect(gotWL.Status.AdmissionChecks[0].Message).To(gomega.Equal("updated concurrently"))
 	})
 })

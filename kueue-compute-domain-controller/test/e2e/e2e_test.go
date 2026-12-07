@@ -464,11 +464,12 @@ var _ = Describe("Manager", Ordered, func() {
 				gotCD := &nvv1beta1.ComputeDomain{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)).To(Succeed())
 				g.Expect(gotCD.Annotations).To(
-					HaveKeyWithValue(constants.ActivatedAnnotation, constants.ActivatedAnnotationValue),
+					HaveKeyWithValue(constants.ActivatedAnnotation, Not(BeEmpty())),
 				)
 
 				latestWL := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&gotWL), latestWL)).To(Succeed())
+				g.Expect(gotCD.Annotations[constants.ActivatedAnnotation]).NotTo(Equal(latestWL.ResourceVersion))
 				g.Expect(apimeta.IsStatusConditionTrue(latestWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeTrue())
 				g.Expect(latestWL.Status.AdmissionChecks).To(HaveLen(1))
 				check := latestWL.Status.AdmissionChecks[0]

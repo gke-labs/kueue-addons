@@ -178,7 +178,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, fmt.Errorf("listing ComputeDomains for Workload: %w", err)
 	}
 
-	if staleCD := findActivatedComputeDomain(cdList.Items); staleCD != nil {
+	if staleCD := findStaleActivatedComputeDomain(cdList.Items, wl.ResourceVersion); staleCD != nil {
 		msg := fmt.Sprintf("Waiting for stale ComputeDomain %q teardown", staleCD.Name)
 		if err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
 			return ctrl.Result{}, err
@@ -199,7 +199,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	activeCDs, deletingCD := partitionUnactivatedComputeDomains(cdList.Items)
+	activeCDs, deletingCD := partitionCurrentComputeDomains(cdList.Items)
 	if len(activeCDs) > 0 {
 		if err := r.deleteDuplicateComputeDomains(ctx, activeCDs[1:]); err != nil {
 			return ctrl.Result{}, err
@@ -497,20 +497,25 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 	cd *nvv1beta1.ComputeDomain,
 	selectedPodSets []selectedPodSet,
 ) error {
-	cdBefore := cd.DeepCopy()
-	if cd.Annotations == nil {
-		cd.Annotations = make(map[string]string, 1)
-	}
-	cd.Annotations[constants.ActivatedAnnotation] = constants.ActivatedAnnotationValue
-	if err := r.client.Patch(
-		ctx,
-		cd,
-		client.MergeFromWithOptions(cdBefore, client.MergeFromWithOptimisticLock{}),
-	); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
+	if cd.Annotations[constants.ActivatedAnnotation] != wl.ResourceVersion {
+		cdBefore := cd.DeepCopy()
+		if cd.Annotations == nil {
+			cd.Annotations = make(map[string]string, 1)
 		}
-		return fmt.Errorf("activating ComputeDomain %q: %w", cd.Name, err)
+		// Record wl.ResourceVersion before marking Ready; applyCheckStates enforces an
+		// optimistic lock on this exact version so cleanup can distinguish an in-flight
+		// activation from a stale ComputeDomain.
+		cd.Annotations[constants.ActivatedAnnotation] = wl.ResourceVersion
+		if err := r.client.Patch(
+			ctx,
+			cd,
+			client.MergeFromWithOptions(cdBefore, client.MergeFromWithOptimisticLock{}),
+		); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("activating ComputeDomain %q: %w", cd.Name, err)
+		}
 	}
 
 	podSetUpdates := make([]*kueueac.PodSetUpdateApplyConfiguration, 0, len(selectedPodSets))
@@ -633,6 +638,9 @@ func (r *WorkloadReconciler) applyCheckStates(
 	wl *kueue.Workload,
 	checks ...*kueueac.AdmissionCheckStateApplyConfiguration,
 ) error {
+	// Keep WithResourceVersion(wl.ResourceVersion): it is the optimistic-lock partner
+	// to ActivatedAnnotation=<wl.ResourceVersion>, guaranteeing Ready cannot commit
+	// once the Workload moves past the version recorded on the ComputeDomain.
 	wlApply := kueueac.Workload(wl.Name, wl.Namespace).
 		WithResourceVersion(wl.ResourceVersion).
 		WithStatus(kueueac.WorkloadStatus().
@@ -761,7 +769,7 @@ func computeDomainName(workloadName, suffix string) string {
 	return prefix + "-" + suffix
 }
 
-func partitionUnactivatedComputeDomains(
+func partitionCurrentComputeDomains(
 	cds []nvv1beta1.ComputeDomain,
 ) ([]*nvv1beta1.ComputeDomain, *nvv1beta1.ComputeDomain) {
 	var active []*nvv1beta1.ComputeDomain
@@ -780,10 +788,19 @@ func partitionUnactivatedComputeDomains(
 	return active, oldestDeleting
 }
 
-func findActivatedComputeDomain(cds []nvv1beta1.ComputeDomain) *nvv1beta1.ComputeDomain {
+// isStaleActivatedComputeDomain reports whether cd was activated for a different
+// Workload ResourceVersion than workloadRV. An empty annotation means unactivated;
+// an exact match means activation for this Workload version is in progress and
+// safe to resume because the AdmissionCheck has not yet transitioned to Ready.
+func isStaleActivatedComputeDomain(cd *nvv1beta1.ComputeDomain, workloadRV string) bool {
+	activatedRV := cd.Annotations[constants.ActivatedAnnotation]
+	return activatedRV != "" && activatedRV != workloadRV
+}
+
+func findStaleActivatedComputeDomain(cds []nvv1beta1.ComputeDomain, workloadRV string) *nvv1beta1.ComputeDomain {
 	var oldest *nvv1beta1.ComputeDomain
 	for i := range cds {
-		if cds[i].Annotations[constants.ActivatedAnnotation] != constants.ActivatedAnnotationValue {
+		if !isStaleActivatedComputeDomain(&cds[i], workloadRV) {
 			continue
 		}
 		if oldest == nil || compareComputeDomainsByAge(&cds[i], oldest) < 0 {
@@ -856,12 +873,13 @@ func computeDomainPredicate() predicate.TypedPredicate[*nvv1beta1.ComputeDomain]
 				return false
 			}
 			// Ignore ComputeDomain.Status.Nodes churn from dra-driver-nvidia-gpu on large jobs
-			// and our own activated="" -> "true" write (which otherwise self-triggers a cache-skew
+			// and our own activated="" -> "<rv>" write (which otherwise self-triggers a cache-skew
 			// reconcile before the Workload Ready status hits the informer cache).
-			activatedCleared := oldCD.Annotations[constants.ActivatedAnnotation] == constants.ActivatedAnnotationValue &&
-				newCD.Annotations[constants.ActivatedAnnotation] != constants.ActivatedAnnotationValue
+			oldActivated := oldCD.Annotations[constants.ActivatedAnnotation]
+			newActivated := newCD.Annotations[constants.ActivatedAnnotation]
+			activatedChanged := oldActivated != "" && newActivated != oldActivated
 			return oldCD.DeletionTimestamp.IsZero() != newCD.DeletionTimestamp.IsZero() ||
-				activatedCleared ||
+				activatedChanged ||
 				oldCD.Labels[constants.WorkloadUIDLabel] != newCD.Labels[constants.WorkloadUIDLabel]
 		},
 		DeleteFunc: func(e event.TypedDeleteEvent[*nvv1beta1.ComputeDomain]) bool {
