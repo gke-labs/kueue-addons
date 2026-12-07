@@ -820,7 +820,7 @@ type reconcileWriteTracker struct {
 	cdPatchHasRV      bool
 }
 
-func (tr *reconcileWriteTracker) interceptorFuncs() interceptor.Funcs {
+func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Funcs {
 	tr.statusApply.OnApply = func(*kueueac.WorkloadApplyConfiguration) {
 		tr.writeOrder = append(tr.writeOrder, testWriteOpApplyStatus)
 	}
@@ -842,6 +842,23 @@ func (tr *reconcileWriteTracker) interceptorFuncs() interceptor.Funcs {
 			}
 		}
 		return c.Patch(ctx, obj, patch, opts...)
+	}
+	funcs.Delete = func(
+		ctx context.Context,
+		c client.WithWatch,
+		obj client.Object,
+		opts ...client.DeleteOption,
+	) error {
+		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && obj.GetUID() != "" {
+			var deleteOpts client.DeleteOptions
+			deleteOpts.ApplyOptions(opts)
+			uid := obj.GetUID()
+			want := &metav1.Preconditions{UID: &uid}
+			if diff := cmp.Diff(want, deleteOpts.Preconditions); diff != "" {
+				t.Errorf("unexpected ComputeDomain Delete() preconditions (-want,+got):\n%s", diff)
+			}
+		}
+		return c.Delete(ctx, obj, opts...)
 	}
 	return funcs
 }
@@ -866,7 +883,7 @@ func (tr *reconcileWriteTracker) buildClients(t *testing.T, tc workloadReconcile
 		WithStatusSubresource(&kueue.Workload{}, &nvv1beta1.ComputeDomain{}).
 		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainWorkloadUIDIndexKey, indexComputeDomainByWorkloadUID).
 		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainUIDIndexKey, indexComputeDomainByUID).
-		WithInterceptorFuncs(tr.interceptorFuncs())
+		WithInterceptorFuncs(tr.interceptorFuncs(t))
 	apiReaderBuilder := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithInterceptorFuncs(interceptor.Funcs{

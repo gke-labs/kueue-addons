@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -371,19 +370,26 @@ func TestCleanupReconciler(t *testing.T) {
 		testWLName      = "train"
 		testWLUID       = types.UID("wl-uid-1")
 		testCDUID       = types.UID("cd-uid-1")
+		testCDRV        = "42"
 		testActivatedRV = "10"
+		testSecondCheck = kueue.AdmissionCheckReference("compute-domain-2")
 		testOtherCheck  = kueue.AdmissionCheckReference("other-check")
 		teardownTimeout = 5 * time.Minute
 	)
 	now := time.Date(2026, 1, 2, 3, 10, 0, 500_000_000, time.UTC)
+	errGetACFailed := errors.New("get admission check failed")
 	errDeleteFailed := errors.New("delete failed")
 	errPatchFailed := errors.New("patch failed")
-	errCDNotFound := apierrors.NewNotFound(
-		schema.GroupResource{Group: nvv1beta1.GroupName, Resource: "computedomains"},
-		testCleanupCDName,
-	)
+	cdGroupResource := schema.GroupResource{Group: nvv1beta1.GroupName, Resource: "computedomains"}
+	errCDNotFound := apierrors.NewNotFound(cdGroupResource, testCleanupCDName)
+	errCDConflict := apierrors.NewConflict(cdGroupResource, testCleanupCDName, errors.New("resourceVersion conflict"))
+	wantTimeoutEvent := "Warning " + eventReasonTeardownTimeout +
+		" Deleted stale ComputeDomain " + testCleanupCDName +
+		" after teardown timeout " + teardownTimeout.String() + " with active Pods"
 
 	managedAC := utiltesting.MakeAdmissionCheck(string(testCleanupCheckName)).
+		ControllerName(constants.ControllerName)
+	managedAC2 := utiltesting.MakeAdmissionCheck(string(testSecondCheck)).
 		ControllerName(constants.ControllerName)
 	otherAC := utiltesting.MakeAdmissionCheck(string(testOtherCheck)).
 		ControllerName("example.io/other")
@@ -399,10 +405,12 @@ func TestCleanupReconciler(t *testing.T) {
 
 	baseCD := utiltesting.MakeComputeDomain(testCleanupCDName, testCleanupNS).
 		UID(testCDUID).
+		ResourceVersion(testCDRV).
 		WorkloadUID(testWLUID).
 		Activated(testActivatedRV)
 	baseWL := utiltesting.MakeWorkload(testWLName, testCleanupNS).
 		UID(testWLUID).
+		ResourceVersion(testActivatedRV).
 		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now).
 		AdmissionChecks(readyCheckForCD.Clone().Obj())
 
@@ -420,17 +428,20 @@ func TestCleanupReconciler(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		objects                  []client.Object
-		timeout                  time.Duration
-		patchErr                 error
-		deleteErr                error
-		wantResult               ctrl.Result
-		wantErr                  error
-		wantDeleted              bool
-		wantPatchCalls           int
-		wantAnnotations          map[string]string
-		wantTeardownStartedAt    string
-		wantEventReasonSubstring string
+		objects               []client.Object
+		timeout               time.Duration
+		nilRecorder           bool
+		getACErr              error
+		patchErr              error
+		deleteErr             error
+		wantResult            ctrl.Result
+		wantErr               error
+		wantDeleted           bool
+		wantPatchCalls        int
+		wantPatchHasRV        bool
+		wantAnnotations       map[string]string
+		wantTeardownStartedAt string
+		wantEvents            []string
 	}{
 		"missing ComputeDomain returns without error": {
 			timeout:     teardownTimeout,
@@ -461,6 +472,89 @@ func TestCleanupReconciler(t *testing.T) {
 			timeout:        teardownTimeout,
 			wantPatchCalls: 0,
 		},
+		"error getting AdmissionCheck is returned": {
+			objects: []client.Object{
+				baseWL.Clone().Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:  teardownTimeout,
+			getACErr: errGetACFailed,
+			wantErr:  errGetACFailed,
+		},
+		"Workload referencing missing AdmissionCheck deletes ComputeDomain": {
+			objects: []client.Object{
+				baseWL.Clone().Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:     teardownTimeout,
+			wantDeleted: true,
+		},
+		"Workload with only foreign AdmissionChecks deletes ComputeDomain": {
+			objects: []client.Object{
+				otherAC.Clone().Obj(),
+				baseWL.Clone().AdmissionChecks(
+					utiltesting.MakeAdmissionCheckState(testOtherCheck).State(kueue.CheckStateReady).Obj(),
+				).Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:     teardownTimeout,
+			wantDeleted: true,
+		},
+		"Workload with two owned checks keeps ComputeDomain when Ready check names it": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				managedAC2.Clone().Obj(),
+				baseWL.Clone().AdmissionChecks(
+					utiltesting.MakeAdmissionCheckState(testSecondCheck).Obj(),
+					readyCheckForCD.Clone().Obj(),
+				).Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:        teardownTimeout,
+			wantPatchCalls: 0,
+		},
+		"Ready check naming another ComputeDomain deletes stale ComputeDomain": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().AdmissionChecks(
+					utiltesting.MakeAdmissionCheckState(testCleanupCheckName).
+						State(kueue.CheckStateReady).
+						PodSetUpdates(kueue.PodSetUpdate{
+							Name: testCleanupPodSetName,
+							Labels: map[string]string{
+								constants.PodComputeDomainLabel: "other-cd",
+							},
+						}).
+						Obj(),
+				).Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:     teardownTimeout,
+			wantDeleted: true,
+		},
+		"Pending check with ComputeDomain activated for current Workload resourceVersion is kept": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().AdmissionChecks(
+					utiltesting.MakeAdmissionCheckState(testCleanupCheckName).Obj(),
+				).Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:        teardownTimeout,
+			wantPatchCalls: 0,
+		},
+		"Pending check with ComputeDomain activated for older Workload resourceVersion deletes ComputeDomain": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().
+					ResourceVersion("11").
+					AdmissionChecks(utiltesting.MakeAdmissionCheckState(testCleanupCheckName).Obj()).
+					Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:     teardownTimeout,
+			wantDeleted: true,
+		},
 		"non-stale ComputeDomain with teardown-started-at clears annotation and keeps other annotations": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
@@ -476,6 +570,7 @@ func TestCleanupReconciler(t *testing.T) {
 			},
 			timeout:        teardownTimeout,
 			wantPatchCalls: 1,
+			wantPatchHasRV: true,
 			wantAnnotations: map[string]string{
 				constants.ActivatedAnnotation: testActivatedRV,
 				"example.io/keep":             "yes",
@@ -493,6 +588,23 @@ func TestCleanupReconciler(t *testing.T) {
 			timeout:               teardownTimeout,
 			patchErr:              errCDNotFound,
 			wantPatchCalls:        1,
+			wantPatchHasRV:        true,
+			wantTeardownStartedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano),
+		},
+		"conflict clearing teardown-started-at is returned": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().Obj(),
+				baseCD.Clone().Annotation(
+					constants.TeardownStartedAtAnnotation,
+					now.Add(-1*time.Minute).Format(time.RFC3339Nano),
+				).Obj(),
+			},
+			timeout:               teardownTimeout,
+			patchErr:              errCDConflict,
+			wantErr:               errCDConflict,
+			wantPatchCalls:        1,
+			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano),
 		},
 		"transient patch error clearing teardown-started-at is returned": {
@@ -508,6 +620,7 @@ func TestCleanupReconciler(t *testing.T) {
 			patchErr:              errPatchFailed,
 			wantErr:               errPatchFailed,
 			wantPatchCalls:        1,
+			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano),
 		},
 		"stale ComputeDomain with zero timeout deletes immediately even with active Pod": {
@@ -597,9 +710,38 @@ func TestCleanupReconciler(t *testing.T) {
 				).Obj(),
 				runningPod.DeepCopy(),
 			},
-			timeout:                  teardownTimeout,
-			wantDeleted:              true,
-			wantEventReasonSubstring: eventReasonTeardownTimeout,
+			timeout:     teardownTimeout,
+			wantDeleted: true,
+			wantEvents:  []string{wantTimeoutEvent},
+		},
+		"stale ComputeDomain after teardown timeout with nil recorder deletes without panicking": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().EvictedAt(now).Obj(),
+				baseCD.Clone().Annotation(
+					constants.TeardownStartedAtAnnotation,
+					now.Add(-teardownTimeout).Format(time.RFC3339Nano),
+				).Obj(),
+				runningPod.DeepCopy(),
+			},
+			timeout:     teardownTimeout,
+			nilRecorder: true,
+			wantDeleted: true,
+		},
+		"delete error after teardown timeout returns error and emits no event": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().EvictedAt(now).Obj(),
+				baseCD.Clone().Annotation(
+					constants.TeardownStartedAtAnnotation,
+					now.Add(-teardownTimeout).Format(time.RFC3339Nano),
+				).Obj(),
+				runningPod.DeepCopy(),
+			},
+			timeout:               teardownTimeout,
+			deleteErr:             errDeleteFailed,
+			wantErr:               errDeleteFailed,
+			wantTeardownStartedAt: now.Add(-teardownTimeout).Format(time.RFC3339Nano),
 		},
 		"NotFound on delete after teardown timeout emits no event": {
 			objects: []client.Object{
@@ -671,6 +813,7 @@ func TestCleanupReconciler(t *testing.T) {
 			}
 
 			patchCalls := 0
+			patchHasRV := false
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(tc.objects...).
@@ -678,6 +821,18 @@ func TestCleanupReconciler(t *testing.T) {
 				WithIndex(&kueue.Workload{}, workloadUIDIndexKey, indexWorkloadByUID).
 				WithIndex(&corev1.Pod{}, activePodComputeDomainIndexKey, indexActivePodByComputeDomain).
 				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(
+						ctx context.Context,
+						c client.WithWatch,
+						key client.ObjectKey,
+						obj client.Object,
+						opts ...client.GetOption,
+					) error {
+						if _, ok := obj.(*kueue.AdmissionCheck); ok && tc.getACErr != nil {
+							return tc.getACErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
 					List: func(
 						ctx context.Context,
 						c client.WithWatch,
@@ -687,8 +842,8 @@ func TestCleanupReconciler(t *testing.T) {
 						if _, ok := list.(*corev1.PodList); ok {
 							var listOpts client.ListOptions
 							listOpts.ApplyOptions(opts)
-							if listOpts.Limit != 1 {
-								t.Errorf("List(PodList) limit = %d, want 1", listOpts.Limit)
+							if diff := cmp.Diff(int64(1), listOpts.Limit); diff != "" {
+								t.Errorf("unexpected List(PodList) limit (-want,+got):\n%s", diff)
 							}
 						}
 						return c.List(ctx, list, opts...)
@@ -701,6 +856,9 @@ func TestCleanupReconciler(t *testing.T) {
 						opts ...client.PatchOption,
 					) error {
 						patchCalls++
+						if data, err := patch.Data(obj); err == nil {
+							patchHasRV = strings.Contains(string(data), `"resourceVersion":"`+testCDRV+`"`)
+						}
 						if tc.patchErr != nil {
 							return tc.patchErr
 						}
@@ -715,10 +873,10 @@ func TestCleanupReconciler(t *testing.T) {
 						var deleteOpts client.DeleteOptions
 						deleteOpts.ApplyOptions(opts)
 						if obj.GetUID() != "" {
-							if deleteOpts.Preconditions == nil ||
-								deleteOpts.Preconditions.UID == nil ||
-								*deleteOpts.Preconditions.UID != obj.GetUID() {
-								t.Errorf("Delete() preconditions = %+v, want UID %q", deleteOpts.Preconditions, obj.GetUID())
+							uid := obj.GetUID()
+							want := &metav1.Preconditions{UID: &uid}
+							if diff := cmp.Diff(want, deleteOpts.Preconditions); diff != "" {
+								t.Errorf("unexpected Delete() preconditions (-want,+got):\n%s", diff)
 							}
 						}
 						if tc.deleteErr != nil {
@@ -729,10 +887,17 @@ func TestCleanupReconciler(t *testing.T) {
 				}).
 				Build()
 
-			recorder := events.NewFakeRecorder(4)
+			var (
+				recorder         *events.FakeRecorder
+				reconcilerEvents events.EventRecorder
+			)
+			if !tc.nilRecorder {
+				recorder = events.NewFakeRecorder(4)
+				reconcilerEvents = recorder
+			}
 			reconciler := NewCleanupReconciler(
 				fakeClient,
-				recorder,
+				reconcilerEvents,
 				WithTeardownTimeout(tc.timeout),
 			)
 			reconciler.clock = clocktesting.NewFakePassiveClock(now)
@@ -748,8 +913,11 @@ func TestCleanupReconciler(t *testing.T) {
 			if diff := cmp.Diff(tc.wantResult, gotResult); diff != "" {
 				t.Errorf("unexpected Reconcile() result (-want,+got):\n%s", diff)
 			}
-			if patchCalls != tc.wantPatchCalls {
-				t.Errorf("Patch() calls = %d, want %d", patchCalls, tc.wantPatchCalls)
+			if diff := cmp.Diff(tc.wantPatchCalls, patchCalls); diff != "" {
+				t.Errorf("unexpected Patch() call count (-want,+got):\n%s", diff)
+			}
+			if patchHasRV != tc.wantPatchHasRV {
+				t.Errorf("Patch() carried resourceVersion = %v, want %v", patchHasRV, tc.wantPatchHasRV)
 			}
 
 			gotCD := &nvv1beta1.ComputeDomain{}
@@ -773,22 +941,15 @@ func TestCleanupReconciler(t *testing.T) {
 				}
 			}
 
-			close(recorder.Events)
 			var gotEvents []string
-			for ev := range recorder.Events {
-				gotEvents = append(gotEvents, ev)
+			if recorder != nil {
+				close(recorder.Events)
+				for ev := range recorder.Events {
+					gotEvents = append(gotEvents, ev)
+				}
 			}
-			if tc.wantEventReasonSubstring == "" {
-				if len(gotEvents) != 0 {
-					t.Errorf("recorder events = %v, want none", gotEvents)
-				}
-			} else {
-				matched := slices.ContainsFunc(gotEvents, func(ev string) bool {
-					return strings.Contains(ev, tc.wantEventReasonSubstring)
-				})
-				if !matched {
-					t.Errorf("recorder events = %v, want event containing %q", gotEvents, tc.wantEventReasonSubstring)
-				}
+			if diff := cmp.Diff(tc.wantEvents, gotEvents, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected recorded events (-want,+got):\n%s", diff)
 			}
 		})
 	}

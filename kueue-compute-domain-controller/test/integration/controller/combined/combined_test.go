@@ -17,11 +17,13 @@ limitations under the License.
 package combined_test
 
 import (
+	"slices"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -35,11 +37,12 @@ import (
 )
 
 const (
-	combinedClusterQueue  = kueue.ClusterQueueReference("gb200-cq")
-	combinedWorkersPodSet = kueue.PodSetReference("workers")
-	combinedContainerName = "trainer"
-	combinedPauseImage    = "registry.k8s.io/pause:3.10"
-	combinedGPUResource   = corev1.ResourceName("nvidia.com/gpu")
+	combinedClusterQueue             = kueue.ClusterQueueReference("gb200-cq")
+	combinedWorkersPodSet            = kueue.PodSetReference("workers")
+	combinedContainerName            = "trainer"
+	combinedPauseImage               = "registry.k8s.io/pause:3.10"
+	combinedGPUResource              = corev1.ResourceName("nvidia.com/gpu")
+	combinedTeardownTimeoutEventName = "ComputeDomainTeardownTimeout"
 )
 
 var _ = ginkgo.Describe("Combined Reconcilers", func() {
@@ -384,5 +387,15 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 				gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, cd2.Name),
 			)
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("verifying no teardown timeout Event was emitted for the Workload")
+		gomega.Consistently(func(g gomega.Gomega) {
+			eventList := &eventsv1.EventList{}
+			g.Expect(k8sClient.List(ctx, eventList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			hasTimeoutEvent := slices.ContainsFunc(eventList.Items, func(ev eventsv1.Event) bool {
+				return ev.Reason == combinedTeardownTimeoutEventName && ev.Regarding.UID == wl.UID
+			})
+			g.Expect(hasTimeoutEvent).To(gomega.BeFalse())
+		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 	})
 })

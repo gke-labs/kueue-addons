@@ -19,6 +19,7 @@ package cleanup_test
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -32,7 +33,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -47,10 +47,29 @@ const (
 	cleanupContainerName       = "trainer"
 	cleanupPauseImage          = "registry.k8s.io/pause:3.10"
 	teardownTimeoutEventReason = "ComputeDomainTeardownTimeout"
-	cleanupControllerName      = "computedomain-cleanup"
-	reconcileTotalMetricName   = "controller_runtime_reconcile_total"
 	integrationResyncPeriod    = 1200 * time.Millisecond
 )
+
+type cdGetCounter struct {
+	client.Client
+	target types.NamespacedName
+	count  atomic.Int64
+}
+
+func (c *cdGetCounter) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	err := c.Client.Get(ctx, key, obj, opts...)
+	if err == nil {
+		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && key == c.target {
+			c.count.Add(1)
+		}
+	}
+	return err
+}
 
 var _ = ginkgo.Describe("CleanupReconciler", func() {
 	var (
@@ -337,21 +356,26 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("verifying teardown-started-at is set and the ComputeDomain waits before the timeout")
+		var startedAt time.Time
 		gomega.Eventually(func(g gomega.Gomega) {
 			got := &nvv1beta1.ComputeDomain{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), got)).To(gomega.Succeed())
 			g.Expect(got.Annotations).To(gomega.HaveKey(constants.TeardownStartedAtAnnotation))
+			var parseErr error
+			startedAt, parseErr = time.Parse(time.RFC3339Nano, got.Annotations[constants.TeardownStartedAtAnnotation])
+			g.Expect(parseErr).NotTo(gomega.HaveOccurred())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), &nvv1beta1.ComputeDomain{})).To(gomega.Succeed())
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("verifying the ComputeDomain is deleted and a Warning Event is emitted after timeout")
+		ginkgo.By("verifying the ComputeDomain is deleted only after timeout and a Warning Event is emitted")
 		gomega.Eventually(func(g gomega.Gomega) {
 			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), &nvv1beta1.ComputeDomain{})
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+		gomega.Expect(time.Now().UTC()).To(gomega.BeTemporally(">=", startedAt.Add(integrationTeardownTimeout)))
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			eventList := &eventsv1.EventList{}
@@ -613,13 +637,6 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		const cdName = "cd-resync"
 		now := time.Now().UTC()
 
-		ginkgo.By("waiting for the shared manager cache to contain no leftover managed ComputeDomains")
-		gomega.Eventually(func(g gomega.Gomega) {
-			cdList := &nvv1beta1.ComputeDomainList{}
-			g.Expect(mgrClient.List(ctx, cdList)).To(gomega.Succeed())
-			g.Expect(cdList.Items).To(gomega.BeEmpty())
-		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
 		ginkgo.By("starting a namespace-scoped manager with a periodic ComputeDomain resync")
 		resyncCacheOpts, err := controller.CacheOptions(integrationResyncPeriod)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -635,10 +652,15 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
+		countedClient := &cdGetCounter{
+			Client: resyncMgr.GetClient(),
+			target: types.NamespacedName{Namespace: ns.Name, Name: cdName},
+		}
+
 		resyncCtx, cancelResyncMgr := context.WithCancel(context.Background())
 		gomega.Expect(controller.SetupIndexers(resyncCtx, resyncMgr.GetFieldIndexer())).To(gomega.Succeed())
 		gomega.Expect(controller.NewCleanupReconciler(
-			resyncMgr.GetClient(),
+			countedClient,
 			nil,
 			controller.WithTeardownTimeout(integrationTeardownTimeout),
 		).SetupWithManager(resyncMgr)).To(gomega.Succeed())
@@ -694,70 +716,18 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			g.Expect(resyncWL.Status.AdmissionChecks).To(gomega.BeComparableTo(wlUpdate.Status.AdmissionChecks))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("recording the reconcile counter baseline and creating a kept ComputeDomain")
-		var beforeCreate float64
-		mfs, err := ctrlmetrics.Registry.Gather()
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		for _, mf := range mfs {
-			if mf.GetName() != reconcileTotalMetricName {
-				continue
-			}
-			for _, m := range mf.GetMetric() {
-				var isController, isSuccess bool
-				for _, l := range m.GetLabel() {
-					if l.GetName() == "controller" && l.GetValue() == cleanupControllerName {
-						isController = true
-					}
-					if l.GetName() == "result" && l.GetValue() == "success" {
-						isSuccess = true
-					}
-				}
-				if isController && isSuccess {
-					beforeCreate = m.GetCounter().GetValue()
-				}
-			}
-		}
-
+		ginkgo.By("creating a kept ComputeDomain")
 		cd := utiltesting.MakeComputeDomain(cdName, ns.Name).
 			WorkloadUID(wl.UID).
 			Activated(wlUpdate.ResourceVersion).
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, cd)).To(gomega.Succeed())
 		initialRV := cd.ResourceVersion
-		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
-			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cd))).To(gomega.Succeed())
-			gomega.Eventually(func(g gomega.Gomega) {
-				err := mgrClient.Get(ctx, client.ObjectKeyFromObject(cd), &nvv1beta1.ComputeDomain{})
-				g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-		})
 
-		ginkgo.By("verifying periodic resync increases the reconcile counter while the ComputeDomain stays unchanged")
-		// Both managers reconcile the Create event (+2). Reaching +4 with zero writes requires at least two resyncs.
+		ginkgo.By("verifying periodic resync reconciles the ComputeDomain while its resourceVersion stays unchanged")
+		// Create triggers one reconcile; reaching 3 with an unchanged resourceVersion proves at least two resyncs.
 		gomega.Eventually(func(g gomega.Gomega) {
-			var current float64
-			families, gatherErr := ctrlmetrics.Registry.Gather()
-			g.Expect(gatherErr).NotTo(gomega.HaveOccurred())
-			for _, mf := range families {
-				if mf.GetName() != reconcileTotalMetricName {
-					continue
-				}
-				for _, m := range mf.GetMetric() {
-					var isController, isSuccess bool
-					for _, l := range m.GetLabel() {
-						if l.GetName() == "controller" && l.GetValue() == cleanupControllerName {
-							isController = true
-						}
-						if l.GetName() == "result" && l.GetValue() == "success" {
-							isSuccess = true
-						}
-					}
-					if isController && isSuccess {
-						current = m.GetCounter().GetValue()
-					}
-				}
-			}
-			g.Expect(current).To(gomega.BeNumerically(">=", beforeCreate+4))
+			g.Expect(countedClient.count.Load()).To(gomega.BeNumerically(">=", 3))
 
 			got := &nvv1beta1.ComputeDomain{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), got)).To(gomega.Succeed())
@@ -822,13 +792,6 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Activated(activatedRV).
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, cd)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
-			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cd))).To(gomega.Succeed())
-			gomega.Eventually(func(g gomega.Gomega) {
-				err := mgrClient.Get(ctx, client.ObjectKeyFromObject(cd), &nvv1beta1.ComputeDomain{})
-				g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-		})
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			current := &kueue.Workload{}

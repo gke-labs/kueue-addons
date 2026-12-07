@@ -178,9 +178,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
+	activeCDs, deletingCD := partitionCurrentComputeDomains(cds)
+
 	selectedPodSets := selectManagedPodSets(wl, r.managedResources)
 	if len(selectedPodSets) == 0 {
-		if err := deleteUnactivatedComputeDomains(ctx, r.client, cds); err != nil {
+		if err := deleteActiveComputeDomains(ctx, r.client, activeCDs, "unneeded"); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.markCheckReady(ctx, wl, check, msgNoManagedResources, nil); err != nil {
@@ -190,11 +192,10 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	activeCDs, deletingCD := partitionCurrentComputeDomains(cds)
 	if len(activeCDs) > 0 {
 		// activeCDs is sorted oldest-first by partitionCurrentComputeDomains;
-		// keep activeCDs[0] and delete any extra unactivated duplicates.
-		if err := deleteDuplicateComputeDomains(ctx, r.client, activeCDs[1:]); err != nil {
+		// keep activeCDs[0] and delete any extra duplicates.
+		if err := deleteActiveComputeDomains(ctx, r.client, activeCDs[1:], "duplicate"); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.reconcileClaimTemplate(ctx, wl, check, activeCDs[0], selectedPodSets)

@@ -44,7 +44,7 @@ const (
 	eventuallyTimeout          = 10 * time.Second
 	consistentlyDuration       = 250 * time.Millisecond
 	pollInterval               = 50 * time.Millisecond
-	integrationTeardownTimeout = 2 * time.Second
+	integrationTeardownTimeout = 4 * time.Second
 )
 
 var (

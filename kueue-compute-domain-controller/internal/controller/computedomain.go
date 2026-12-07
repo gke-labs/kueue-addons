@@ -75,30 +75,26 @@ func deleteComputeDomain(ctx context.Context, c client.Client, cd *nvv1beta1.Com
 	return true, nil
 }
 
-// deleteUnactivatedComputeDomains deletes each non-deleting ComputeDomain in cds.
-func deleteUnactivatedComputeDomains(ctx context.Context, c client.Client, cds []nvv1beta1.ComputeDomain) error {
-	for i := range cds {
-		cd := &cds[i]
+// deleteActiveComputeDomains deletes each non-deleting ComputeDomain in cds.
+// If a ComputeDomain already has a deletion timestamp, deleteActiveComputeDomains skips it.
+// It logs each confirmed deletion at V(3) with reason.
+func deleteActiveComputeDomains(
+	ctx context.Context,
+	c client.Client,
+	cds []*nvv1beta1.ComputeDomain,
+	reason string,
+) error {
+	log := ctrl.LoggerFrom(ctx)
+	for _, cd := range cds {
 		if !cd.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if _, err := deleteComputeDomain(ctx, c, cd); err != nil {
-			return fmt.Errorf("deleting unneeded unactivated ComputeDomain %q: %w", cd.Name, err)
-		}
-	}
-	return nil
-}
-
-// deleteDuplicateComputeDomains deletes each duplicate unactivated ComputeDomain in extras.
-func deleteDuplicateComputeDomains(ctx context.Context, c client.Client, extras []*nvv1beta1.ComputeDomain) error {
-	log := ctrl.LoggerFrom(ctx)
-	for _, extra := range extras {
-		deleted, err := deleteComputeDomain(ctx, c, extra)
+		deleted, err := deleteComputeDomain(ctx, c, cd)
 		if err != nil {
-			return fmt.Errorf("deleting duplicate unactivated ComputeDomain %q: %w", extra.Name, err)
+			return fmt.Errorf("deleting %s ComputeDomain %q: %w", reason, cd.Name, err)
 		}
 		if deleted {
-			log.V(2).Info("Deleted duplicate unactivated ComputeDomain", "computeDomain", extra.Name)
+			log.V(3).Info("Deleted ComputeDomain", "computeDomain", cd.Name, "reason", reason)
 		}
 	}
 	return nil
