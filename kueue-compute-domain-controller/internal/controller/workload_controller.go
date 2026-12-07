@@ -17,12 +17,8 @@ limitations under the License.
 package controller
 
 import (
-	"cmp"
 	"context"
-	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -39,7 +35,6 @@ import (
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -53,10 +48,6 @@ import (
 )
 
 const (
-	maxComputeDomainNameLen = 63
-	computeDomainSuffixLen  = 5
-	maxCreateAttempts       = 5
-
 	defaultClaimTemplateTimeout = 30 * time.Second
 
 	msgNoManagedResources       = "No PodSets request managed resources"
@@ -68,8 +59,6 @@ const (
 	eventActionWaitForClaimTemplate     = "WaitForClaimTemplate"
 )
 
-var errComputeDomainNameCollision = errors.New("failed to allocate unique ComputeDomain name")
-
 // WorkloadReconcilerOption configures optional dependencies on WorkloadReconciler.
 type WorkloadReconcilerOption func(*WorkloadReconciler)
 
@@ -78,7 +67,9 @@ type WorkloadReconcilerOption func(*WorkloadReconciler)
 // emitting a Warning Event, and requeuing periodically).
 func WithClaimTemplateTimeout(d time.Duration) WorkloadReconcilerOption {
 	return func(r *WorkloadReconciler) {
-		r.claimTemplateTimeout = d
+		if d > 0 {
+			r.claimTemplateTimeout = d
+		}
 	}
 }
 
@@ -120,7 +111,7 @@ func NewWorkloadReconciler(
 		client:               c,
 		apiReader:            apiReader,
 		recorder:             recorder,
-		managedResources:     maps.Clone(managedResources),
+		managedResources:     managedResources.Clone(),
 		clock:                clock.RealClock{},
 		randSuffix:           func() string { return rand.String(computeDomainSuffixLen) },
 		claimTemplateTimeout: defaultClaimTemplateTimeout,
@@ -201,6 +192,8 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	activeCDs, deletingCD := partitionCurrentComputeDomains(cdList.Items)
 	if len(activeCDs) > 0 {
+		// activeCDs is sorted oldest-first by partitionCurrentComputeDomains;
+		// keep activeCDs[0] and delete any extra unactivated duplicates.
 		if err := r.deleteDuplicateComputeDomains(ctx, activeCDs[1:]); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -214,16 +207,14 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	cd, err := r.createComputeDomain(ctx, wl)
-	if err != nil {
+	if _, err := r.createComputeDomain(ctx, wl); err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.claimTemplateTimeout > 0 {
-		return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
-	}
-	return r.handleMissingClaimTemplate(ctx, wl, check, cd)
+	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 }
 
+// resolveOwnedChecks returns the Workload's AdmissionCheckStates whose AdmissionCheck
+// is managed by this controller.
 func (r *WorkloadReconciler) resolveOwnedChecks(ctx context.Context, wl *kueue.Workload) ([]kueue.AdmissionCheckState, error) {
 	var owned []kueue.AdmissionCheckState
 	for i := range wl.Status.AdmissionChecks {
@@ -242,6 +233,8 @@ func (r *WorkloadReconciler) resolveOwnedChecks(ctx context.Context, wl *kueue.W
 	return owned, nil
 }
 
+// handleDuplicateChecks keeps all Pending owned checks Pending with a diagnostic message
+// and Warning event when a Workload references more than one managed AdmissionCheck.
 func (r *WorkloadReconciler) handleDuplicateChecks(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -300,83 +293,8 @@ func (r *WorkloadReconciler) handleDuplicateChecks(
 	return nil
 }
 
-func (r *WorkloadReconciler) deleteDuplicateComputeDomains(ctx context.Context, extras []*nvv1beta1.ComputeDomain) error {
-	log := ctrl.LoggerFrom(ctx)
-	for _, extra := range extras {
-		if err := r.client.Delete(ctx, extra); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting duplicate unactivated ComputeDomain %q: %w", extra.Name, err)
-		}
-		log.V(2).Info("Deleted duplicate unactivated ComputeDomain", "computeDomain", extra.Name)
-	}
-	return nil
-}
-
-func (r *WorkloadReconciler) deleteUnactivatedComputeDomains(ctx context.Context, cds []nvv1beta1.ComputeDomain) error {
-	for i := range cds {
-		cd := &cds[i]
-		if !cd.DeletionTimestamp.IsZero() {
-			continue
-		}
-		if err := r.client.Delete(ctx, cd); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting unneeded unactivated ComputeDomain %q: %w", cd.Name, err)
-		}
-	}
-	return nil
-}
-
-func (r *WorkloadReconciler) createComputeDomain(ctx context.Context, wl *kueue.Workload) (*nvv1beta1.ComputeDomain, error) {
-	log := ctrl.LoggerFrom(ctx)
-	for range maxCreateAttempts {
-		name := computeDomainName(wl.Name, r.randSuffix())
-
-		existingRCT := &resourcev1.ResourceClaimTemplate{}
-		err := r.apiReader.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: name}, existingRCT)
-		if err == nil {
-			log.V(2).Info("Candidate ResourceClaimTemplate name already exists, retrying", "claimTemplate", name)
-			continue
-		}
-		if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("checking existing ResourceClaimTemplate %q: %w", name, err)
-		}
-
-		cd := &nvv1beta1.ComputeDomain{
-			Name:      name,
-			Namespace: wl.Namespace,
-			Labels: map[string]string{
-				constants.WorkloadUIDLabel: string(wl.UID),
-			},
-			Spec: nvv1beta1.ComputeDomainSpec{
-				NumNodes: 0,
-				Channel: &nvv1beta1.ComputeDomainChannelSpec{
-					ResourceClaimTemplate: nvv1beta1.ComputeDomainResourceClaimTemplate{
-						Name: name,
-					},
-					AllocationMode: nvv1beta1.ComputeDomainChannelAllocationModeSingle,
-				},
-			},
-		}
-		if err := controllerutil.SetControllerReference(
-			wl,
-			cd,
-			r.client.Scheme(),
-			controllerutil.WithBlockOwnerDeletion(false),
-		); err != nil {
-			return nil, fmt.Errorf("setting controller reference on ComputeDomain %q: %w", name, err)
-		}
-
-		if err := r.client.Create(ctx, cd); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				log.V(2).Info("Candidate ComputeDomain name already exists, retrying", "computeDomain", name)
-				continue
-			}
-			return nil, fmt.Errorf("creating ComputeDomain %q: %w", name, err)
-		}
-		log.V(2).Info("Created ComputeDomain", "computeDomain", cd.Name)
-		return cd, nil
-	}
-	return nil, fmt.Errorf("%w after %d attempts", errComputeDomainNameCollision, maxCreateAttempts)
-}
-
+// reconcileClaimTemplate verifies the driver-created ResourceClaimTemplate for cd,
+// recreating cd on name collision or activating it and marking the check Ready once valid.
 func (r *WorkloadReconciler) reconcileClaimTemplate(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -392,7 +310,7 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("getting ResourceClaimTemplate %q: %w", cd.Name, err)
 		}
-		if r.claimTemplateTimeout > 0 && age < r.claimTemplateTimeout {
+		if age < r.claimTemplateTimeout {
 			return ctrl.Result{RequeueAfter: r.claimTemplateTimeout - age}, nil
 		}
 		return r.handleMissingClaimTemplate(ctx, wl, check, cd)
@@ -457,13 +375,8 @@ func (r *WorkloadReconciler) getClaimTemplate(
 	return rct, nil
 }
 
-func (r *WorkloadReconciler) computeDomainAge(cd *nvv1beta1.ComputeDomain) time.Duration {
-	if cd.CreationTimestamp.IsZero() {
-		return 0
-	}
-	return max(r.clock.Since(cd.CreationTimestamp.Time), 0)
-}
-
+// handleMissingClaimTemplate updates the Pending check message, emits a Warning event
+// once per message change, and requeues after claimTemplateTimeout.
 func (r *WorkloadReconciler) handleMissingClaimTemplate(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -490,6 +403,8 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 }
 
+// activateAndMarkReady stamps the ComputeDomain with the Workload's current ResourceVersion
+// and marks the AdmissionCheck Ready with PodSetUpdates via SSA.
 func (r *WorkloadReconciler) activateAndMarkReady(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -582,6 +497,8 @@ func (r *WorkloadReconciler) markCheckReady(
 	return r.applyCheckStates(ctx, wl, checkApply)
 }
 
+// admissionCheckStateApplyConfig converts an existing AdmissionCheckState into an SSA
+// apply configuration so non-Pending owned checks are preserved during status updates.
 func admissionCheckStateApplyConfig(check kueue.AdmissionCheckState) *kueueac.AdmissionCheckStateApplyConfiguration {
 	cfg := kueueac.AdmissionCheckState().
 		WithName(check.Name).
@@ -754,70 +671,6 @@ func containerUsesManagedResource(c *corev1.Container, managedResources sets.Set
 		}
 	}
 	return false
-}
-
-func computeDomainName(workloadName, suffix string) string {
-	prefix := strings.ReplaceAll(workloadName, ".", "-")
-	maxPrefixLen := maxComputeDomainNameLen - 1 - len(suffix)
-	if len(prefix) > maxPrefixLen {
-		prefix = prefix[:maxPrefixLen]
-	}
-	prefix = strings.Trim(prefix, "-")
-	if prefix == "" {
-		prefix = "cd"
-	}
-	return prefix + "-" + suffix
-}
-
-func partitionCurrentComputeDomains(
-	cds []nvv1beta1.ComputeDomain,
-) ([]*nvv1beta1.ComputeDomain, *nvv1beta1.ComputeDomain) {
-	var active []*nvv1beta1.ComputeDomain
-	var oldestDeleting *nvv1beta1.ComputeDomain
-	for i := range cds {
-		cd := &cds[i]
-		if cd.DeletionTimestamp.IsZero() {
-			active = append(active, cd)
-			continue
-		}
-		if oldestDeleting == nil || compareComputeDomainsByAge(cd, oldestDeleting) < 0 {
-			oldestDeleting = cd
-		}
-	}
-	slices.SortFunc(active, compareComputeDomainsByAge)
-	return active, oldestDeleting
-}
-
-// isStaleActivatedComputeDomain reports whether cd was activated for a different
-// Workload ResourceVersion than workloadRV. An empty annotation means unactivated;
-// an exact match means activation for this Workload version is in progress and
-// safe to resume because the AdmissionCheck has not yet transitioned to Ready.
-func isStaleActivatedComputeDomain(cd *nvv1beta1.ComputeDomain, workloadRV string) bool {
-	activatedRV := cd.Annotations[constants.ActivatedAnnotation]
-	return activatedRV != "" && activatedRV != workloadRV
-}
-
-func findStaleActivatedComputeDomain(cds []nvv1beta1.ComputeDomain, workloadRV string) *nvv1beta1.ComputeDomain {
-	var oldest *nvv1beta1.ComputeDomain
-	for i := range cds {
-		if !isStaleActivatedComputeDomain(&cds[i], workloadRV) {
-			continue
-		}
-		if oldest == nil || compareComputeDomainsByAge(&cds[i], oldest) < 0 {
-			oldest = &cds[i]
-		}
-	}
-	return oldest
-}
-
-func compareComputeDomainsByAge(a, b *nvv1beta1.ComputeDomain) int {
-	if a.CreationTimestamp.Before(&b.CreationTimestamp) {
-		return -1
-	}
-	if b.CreationTimestamp.Before(&a.CreationTimestamp) {
-		return 1
-	}
-	return cmp.Compare(a.Name, b.Name)
 }
 
 func isEligibleWorkload(wl *kueue.Workload) bool {

@@ -25,6 +25,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -62,6 +63,10 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		}
 		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			inNS := client.InNamespace(ns.Name)
+			gomega.Expect(k8sClient.DeleteAllOf(ctx, &kueue.Workload{}, inNS)).To(gomega.Succeed())
+			gomega.Expect(k8sClient.DeleteAllOf(ctx, &nvv1beta1.ComputeDomain{}, inNS)).To(gomega.Succeed())
+			gomega.Expect(k8sClient.DeleteAllOf(ctx, &resourcev1.ResourceClaimTemplate{}, inNS)).To(gomega.Succeed())
 			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ns))).To(gomega.Succeed())
 		})
 
@@ -539,8 +544,10 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
 
-		// Create CD while the Workload is still Evicted so the controller does not create another one,
-		// then clear Evicted, stamp CD with the resulting Workload RV, and create the matching RCT.
+		// Create a pre-activated CD and matching RCT while the Workload is still Evicted so
+		// the controller neither creates another CD nor activates this one itself. Then clear
+		// Evicted and update the CD's activated RV inside Eventually so any concurrent
+		// Workload status write by the controller is handled without flaking.
 		wlNoQuota := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wlNoQuota)).To(gomega.Succeed())
 		wlReadyToResume := utiltesting.FromWorkload(wlNoQuota).
@@ -548,15 +555,9 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		resumedCD := utiltesting.MakeComputeDomain("resume-activated-cd", ns.Name).
 			OwnerWorkload(wlNoQuota).
+			Activated("placeholder-rv").
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, resumedCD)).To(gomega.Succeed())
-
-		gomega.Expect(k8sClient.Status().Update(ctx, wlReadyToResume)).To(gomega.Succeed())
-		currentRV := wlReadyToResume.ResourceVersion
-
-		cdPatchBase := resumedCD.DeepCopy()
-		resumedCD.Annotations = map[string]string{constants.ActivatedAnnotation: currentRV}
-		gomega.Expect(k8sClient.Patch(ctx, resumedCD, client.MergeFrom(cdPatchBase))).To(gomega.Succeed())
 
 		rct := utiltesting.MakeResourceClaimTemplate(resumedCD.Name, ns.Name).
 			ComputeDomainUID(resumedCD.UID).
@@ -564,10 +565,21 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
 
+		gomega.Expect(k8sClient.Status().Update(ctx, wlReadyToResume)).To(gomega.Succeed())
+
 		gomega.Eventually(func(g gomega.Gomega) {
 			gotWL := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
 			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			if gotWL.Status.AdmissionChecks[0].State != kueue.CheckStateReady {
+				gotCD := &nvv1beta1.ComputeDomain{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(resumedCD), gotCD)).To(gomega.Succeed())
+				if gotCD.Annotations[constants.ActivatedAnnotation] != gotWL.ResourceVersion {
+					cdPatchBase := gotCD.DeepCopy()
+					gotCD.Annotations[constants.ActivatedAnnotation] = gotWL.ResourceVersion
+					g.Expect(k8sClient.Patch(ctx, gotCD, client.MergeFrom(cdPatchBase))).To(gomega.Succeed())
+				}
+			}
 			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
 			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates).To(gomega.HaveLen(1))
 			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates[0].Labels).To(
