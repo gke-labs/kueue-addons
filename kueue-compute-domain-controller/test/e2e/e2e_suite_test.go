@@ -39,6 +39,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
@@ -137,14 +138,20 @@ func teardownCertManager() {
 	Expect(utils.UninstallCertManager()).To(Succeed(), "Failed to uninstall CertManager")
 }
 
-// verifyClusterPrerequisites checks that Kueue is installed in the target cluster
-// (installed by `make setup-test-e2e`).
+// verifyClusterPrerequisites checks that Kueue and the ComputeDomain CRD are installed
+// in the target cluster (installed by `make setup-test-e2e`).
 func verifyClusterPrerequisites() {
 	By("checking that Kueue is installed")
 	kueueInstalled, err := utils.IsKueueInstalled()
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to check for Kueue")
 	ExpectWithOffset(1, kueueInstalled).To(BeTrue(),
 		"Kueue is not installed in the cluster; run 'make install-kueue' or 'make setup-test-e2e'")
+
+	By("checking that the ComputeDomain CRD is installed")
+	cdCRDInstalled, err := utils.IsComputeDomainCRDInstalled()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to check for ComputeDomain CRD")
+	ExpectWithOffset(1, cdCRDInstalled).To(BeTrue(),
+		"ComputeDomain CRD is not installed in the cluster; run 'make install-compute-domain-crd' or 'make setup-test-e2e'")
 }
 
 func initK8sClient() {
@@ -155,6 +162,7 @@ func initK8sClient() {
 	scheme := runtime.NewScheme()
 	ExpectWithOffset(1, clientgoscheme.AddToScheme(scheme)).To(Succeed())
 	ExpectWithOffset(1, kueue.AddToScheme(scheme)).To(Succeed())
+	ExpectWithOffset(1, nvv1beta1.AddToScheme(scheme)).To(Succeed())
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to create Kubernetes client")

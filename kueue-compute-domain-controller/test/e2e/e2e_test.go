@@ -29,9 +29,14 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
@@ -330,6 +335,290 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(cond).NotTo(BeNil())
 				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(Equal("ParametersNotSupported"))
+			}).Should(Succeed())
+		})
+
+		It("should admit a Kueue-managed Job with an activated ComputeDomain", func(ctx SpecContext) {
+			const (
+				rfName      = kueue.ResourceFlavorReference("gb200-e2e")
+				acName      = kueue.AdmissionCheckReference("compute-domain-job-e2e")
+				cqName      = kueue.ClusterQueueReference("gb200-cq-e2e")
+				lqName      = "gb200-lq-e2e"
+				jobName     = "train-job-e2e"
+				gpuResource = corev1.ResourceName("nvidia.com/gpu")
+			)
+			gpuOne := corev1.ResourceList{gpuResource: resource.MustParse("1")}
+			cpuSmall := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+
+			By("creating Kueue queueing resources with the managed AdmissionCheck")
+			rf := utiltesting.MakeResourceFlavor(string(rfName)).Obj()
+			Expect(k8sClient.Create(ctx, rf)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, rf, true)
+			})
+
+			ac := utiltesting.MakeAdmissionCheck(string(acName)).
+				ControllerName(constants.ControllerName).
+				Obj()
+			Expect(k8sClient.Create(ctx, ac)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
+			})
+
+			cq := utiltesting.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					utiltesting.MakeFlavorQuotas(rfName).
+						Resource(corev1.ResourceCPU, "8").
+						Resource(corev1.ResourceMemory, "8Gi").
+						Resource(gpuResource, "8").
+						Obj(),
+				).
+				AdmissionCheckStrategy(kueue.AdmissionCheckStrategyRule{
+					Name:      acName,
+					OnFlavors: []kueue.ResourceFlavorReference{rfName},
+				}).
+				Obj()
+			Expect(k8sClient.Create(ctx, cq)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			})
+
+			ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-job-"}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+			})
+
+			lq := utiltesting.MakeLocalQueue(lqName, ns.Name).ClusterQueue(cqName).Obj()
+			Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+
+			By("waiting for AdmissionCheck and ClusterQueue to become Active")
+			Eventually(func(g Gomega) {
+				gotAC := &kueue.AdmissionCheck{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), gotAC)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(gotAC.Status.Conditions, kueue.AdmissionCheckActive)).To(BeTrue())
+
+				gotCQ := &kueue.ClusterQueue{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), gotCQ)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(gotCQ.Status.Conditions, kueue.ClusterQueueActive)).To(BeTrue())
+			}).Should(Succeed())
+
+			By("submitting a suspended batch/v1 Job requesting GPUs to the LocalQueue")
+			job := utiltesting.MakeJob(jobName, ns.Name).
+				Queue(lqName).
+				Suspend(true).
+				Parallelism(2).
+				Completions(2).
+				InitContainer("gpu-init", nil, gpuOne).
+				Container("trainer", gpuOne, gpuOne).
+				Container("sidecar", cpuSmall, nil).
+				Obj()
+			Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+			By("verifying Kueue creates the Workload and our controller creates an unactivated ComputeDomain")
+			var gotWL kueue.Workload
+			var createdCD nvv1beta1.ComputeDomain
+			Eventually(func(g Gomega) {
+				wlList := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(
+					ctx, wlList,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{"kueue.x-k8s.io/job-uid": string(job.UID)},
+				)).To(Succeed())
+				g.Expect(wlList.Items).To(HaveLen(1))
+				gotWL = wlList.Items[0]
+				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadQuotaReserved)).To(BeTrue())
+
+				cdList := &nvv1beta1.ComputeDomainList{}
+				g.Expect(k8sClient.List(
+					ctx, cdList,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{constants.WorkloadUIDLabel: string(gotWL.UID)},
+				)).To(Succeed())
+				g.Expect(cdList.Items).To(HaveLen(1))
+				createdCD = cdList.Items[0]
+				g.Expect(createdCD.Spec.NumNodes).To(Equal(0))
+				g.Expect(createdCD.Spec.Channel).NotTo(BeNil())
+				g.Expect(createdCD.Spec.Channel.AllocationMode).To(
+					Equal(nvv1beta1.ComputeDomainChannelAllocationModeSingle),
+				)
+				g.Expect(createdCD.Spec.Channel.ResourceClaimTemplate.Name).To(Equal(createdCD.Name))
+				g.Expect(createdCD.Annotations).NotTo(HaveKey(constants.ActivatedAnnotation))
+				g.Expect(createdCD.OwnerReferences).To(HaveLen(1))
+				g.Expect(createdCD.OwnerReferences[0].Kind).To(Equal("Workload"))
+				g.Expect(createdCD.OwnerReferences[0].Name).To(Equal(gotWL.Name))
+				g.Expect(createdCD.OwnerReferences[0].UID).To(Equal(gotWL.UID))
+				g.Expect(createdCD.OwnerReferences[0].BlockOwnerDeletion).NotTo(BeNil())
+				g.Expect(*createdCD.OwnerReferences[0].BlockOwnerDeletion).To(BeFalse())
+			}).Should(Succeed())
+
+			By("simulating the NVIDIA DRA driver creating the ResourceClaimTemplate for the ComputeDomain")
+			rct := utiltesting.MakeResourceClaimTemplate(createdCD.Name, ns.Name).
+				ComputeDomainUID(createdCD.UID).
+				WorkloadTarget().
+				Obj()
+			Expect(k8sClient.Create(ctx, rct)).To(Succeed())
+
+			By("verifying ComputeDomain activation, Workload admission, and Job PodSetUpdates propagation")
+			Eventually(func(g Gomega) {
+				gotCD := &nvv1beta1.ComputeDomain{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)).To(Succeed())
+				g.Expect(gotCD.Annotations).To(
+					HaveKeyWithValue(constants.ActivatedAnnotation, Not(BeEmpty())),
+				)
+
+				latestWL := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&gotWL), latestWL)).To(Succeed())
+				g.Expect(gotCD.Annotations[constants.ActivatedAnnotation]).NotTo(Equal(latestWL.ResourceVersion))
+				g.Expect(apimeta.IsStatusConditionTrue(latestWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeTrue())
+				g.Expect(latestWL.Status.AdmissionChecks).To(HaveLen(1))
+				check := latestWL.Status.AdmissionChecks[0]
+				g.Expect(check.Name).To(Equal(acName))
+				g.Expect(check.State).To(Equal(kueue.CheckStateReady))
+				g.Expect(check.PodSetUpdates).To(HaveLen(1))
+				g.Expect(check.PodSetUpdates[0].Name).To(Equal(kueue.DefaultPodSetName))
+				g.Expect(check.PodSetUpdates[0].Labels).To(
+					HaveKeyWithValue(constants.PodComputeDomainLabel, createdCD.Name),
+				)
+				g.Expect(check.PodSetUpdates[0].Annotations).To(
+					HaveKeyWithValue(constants.PodContainersAnnotation, "gpu-init,trainer"),
+				)
+
+				gotJob := &batchv1.Job{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), gotJob)).To(Succeed())
+				g.Expect(gotJob.Spec.Suspend).NotTo(BeNil())
+				g.Expect(*gotJob.Spec.Suspend).To(BeFalse())
+				g.Expect(gotJob.Spec.Template.Labels).To(
+					HaveKeyWithValue(constants.PodComputeDomainLabel, createdCD.Name),
+				)
+				g.Expect(gotJob.Spec.Template.Annotations).To(
+					HaveKeyWithValue(constants.PodContainersAnnotation, "gpu-init,trainer"),
+				)
+			}).Should(Succeed())
+		})
+
+		It("should keep duplicate managed AdmissionChecks Pending and emit a Warning for a Job", func(ctx SpecContext) {
+			const (
+				rfName      = kueue.ResourceFlavorReference("gb200-dup-e2e")
+				acName1     = kueue.AdmissionCheckReference("compute-domain-dup-1-e2e")
+				acName2     = kueue.AdmissionCheckReference("compute-domain-dup-2-e2e")
+				cqName      = kueue.ClusterQueueReference("gb200-dup-cq-e2e")
+				lqName      = "gb200-dup-lq-e2e"
+				jobName     = "dup-job-e2e"
+				gpuResource = corev1.ResourceName("nvidia.com/gpu")
+			)
+			gpuOne := corev1.ResourceList{gpuResource: resource.MustParse("1")}
+
+			By("creating Kueue resources with two managed AdmissionChecks")
+			rf := utiltesting.MakeResourceFlavor(string(rfName)).Obj()
+			Expect(k8sClient.Create(ctx, rf)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, rf, true)
+			})
+
+			ac1 := utiltesting.MakeAdmissionCheck(string(acName1)).
+				ControllerName(constants.ControllerName).
+				Obj()
+			Expect(k8sClient.Create(ctx, ac1)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac1, true)
+			})
+
+			ac2 := utiltesting.MakeAdmissionCheck(string(acName2)).
+				ControllerName(constants.ControllerName).
+				Obj()
+			Expect(k8sClient.Create(ctx, ac2)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac2, true)
+			})
+
+			cq := utiltesting.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					utiltesting.MakeFlavorQuotas(rfName).
+						Resource(corev1.ResourceCPU, "8").
+						Resource(corev1.ResourceMemory, "8Gi").
+						Resource(gpuResource, "8").
+						Obj(),
+				).
+				AdmissionCheckStrategy(
+					kueue.AdmissionCheckStrategyRule{
+						Name:      acName1,
+						OnFlavors: []kueue.ResourceFlavorReference{rfName},
+					},
+					kueue.AdmissionCheckStrategyRule{
+						Name:      acName2,
+						OnFlavors: []kueue.ResourceFlavorReference{rfName},
+					},
+				).
+				Obj()
+			Expect(k8sClient.Create(ctx, cq)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			})
+
+			ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-dup-"}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+			})
+
+			lq := utiltesting.MakeLocalQueue(lqName, ns.Name).ClusterQueue(cqName).Obj()
+			Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+
+			By("waiting for both AdmissionChecks and the ClusterQueue to become Active")
+			Eventually(func(g Gomega) {
+				for _, ac := range []*kueue.AdmissionCheck{ac1, ac2} {
+					gotAC := &kueue.AdmissionCheck{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), gotAC)).To(Succeed())
+					g.Expect(apimeta.IsStatusConditionTrue(gotAC.Status.Conditions, kueue.AdmissionCheckActive)).To(BeTrue())
+				}
+				gotCQ := &kueue.ClusterQueue{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), gotCQ)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(gotCQ.Status.Conditions, kueue.ClusterQueueActive)).To(BeTrue())
+			}).Should(Succeed())
+
+			By("submitting a suspended batch/v1 Job to the LocalQueue with duplicate managed checks")
+			job := utiltesting.MakeJob(jobName, ns.Name).
+				Queue(lqName).
+				Suspend(true).
+				Container("trainer", gpuOne, gpuOne).
+				Obj()
+			Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+			By("verifying both checks stay Pending, Warning event is emitted, and Job stays suspended")
+			Eventually(func(g Gomega) {
+				wlList := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(
+					ctx, wlList,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{"kueue.x-k8s.io/job-uid": string(job.UID)},
+				)).To(Succeed())
+				g.Expect(wlList.Items).To(HaveLen(1))
+				gotWL := wlList.Items[0]
+				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadQuotaReserved)).To(BeTrue())
+				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeFalse())
+				g.Expect(gotWL.Status.AdmissionChecks).To(HaveLen(2))
+				for _, check := range gotWL.Status.AdmissionChecks {
+					g.Expect(check.State).To(Equal(kueue.CheckStatePending))
+					g.Expect(check.Message).To(ContainSubstring("multiple AdmissionChecks"))
+				}
+
+				cdList := &nvv1beta1.ComputeDomainList{}
+				g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(Succeed())
+				g.Expect(cdList.Items).To(BeEmpty())
+
+				gotJob := &batchv1.Job{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), gotJob)).To(Succeed())
+				g.Expect(gotJob.Spec.Suspend).NotTo(BeNil())
+				g.Expect(*gotJob.Spec.Suspend).To(BeTrue())
+
+				evList := &eventsv1.EventList{}
+				g.Expect(k8sClient.List(ctx, evList, client.InNamespace(ns.Name))).To(Succeed())
+				g.Expect(evList.Items).To(ContainElement(And(
+					HaveField("Type", corev1.EventTypeWarning),
+					HaveField("Reason", "DuplicateAdmissionChecks"),
+					HaveField("Regarding.Name", gotWL.Name),
+				)))
 			}).Should(Succeed())
 		})
 	})

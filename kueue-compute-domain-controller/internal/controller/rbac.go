@@ -16,12 +16,7 @@ limitations under the License.
 
 package controller
 
-// Least-privilege controller RBAC markers for the Workload and ComputeDomain reconcilers.
-// AdmissionCheck RBAC markers live alongside AdmissionCheckReconciler.
+// Least-privilege controller RBAC markers for the upcoming ComputeDomain teardown reconciler.
+// AdmissionCheck and Workload RBAC markers live alongside their reconcilers.
 //
-// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
-// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads/status,verbs=patch
-// +kubebuilder:rbac:groups=resource.nvidia.com,resources=computedomains,verbs=get;list;watch;create;patch;delete
-// +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaimtemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
