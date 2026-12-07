@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -49,6 +51,7 @@ import (
 
 const (
 	defaultClaimTemplateTimeout = 30 * time.Second
+	maxCreateAttempts           = 5
 
 	msgNoManagedResources       = "No PodSets request managed resources"
 	msgDuplicateAdmissionChecks = "Workload has multiple AdmissionChecks managed by " + constants.ControllerName + "; at most one is supported"
@@ -58,6 +61,8 @@ const (
 	eventReasonClaimTemplateNotReady    = "ClaimTemplateNotReady"
 	eventActionWaitForClaimTemplate     = "WaitForClaimTemplate"
 )
+
+var errComputeDomainNameCollision = errors.New("failed to allocate unique ComputeDomain name")
 
 // WorkloadReconcilerOption configures optional dependencies on WorkloadReconciler.
 type WorkloadReconcilerOption func(*WorkloadReconciler)
@@ -159,17 +164,12 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	log := ctrl.LoggerFrom(ctx)
 	log.V(3).Info("Reconciling Workload AdmissionCheck", "admissionCheck", check.Name)
 
-	cdList := &nvv1beta1.ComputeDomainList{}
-	if err := r.client.List(
-		ctx,
-		cdList,
-		client.InNamespace(wl.Namespace),
-		client.MatchingFields{computeDomainWorkloadUIDIndexKey: string(wl.UID)},
-	); err != nil {
-		return ctrl.Result{}, fmt.Errorf("listing ComputeDomains for Workload: %w", err)
+	cds, err := listComputeDomainsByWorkloadUID(ctx, r.client, wl.Namespace, wl.UID)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	if staleCD := findStaleActivatedComputeDomain(cdList.Items, wl.ResourceVersion); staleCD != nil {
+	if staleCD := findStaleActivatedComputeDomain(cds, wl.ResourceVersion); staleCD != nil {
 		msg := fmt.Sprintf("Waiting for stale ComputeDomain %q teardown", staleCD.Name)
 		if err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
 			return ctrl.Result{}, err
@@ -180,7 +180,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	selectedPodSets := selectManagedPodSets(wl, r.managedResources)
 	if len(selectedPodSets) == 0 {
-		if err := r.deleteUnactivatedComputeDomains(ctx, cdList.Items); err != nil {
+		if err := deleteUnactivatedComputeDomains(ctx, r.client, cds); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.markCheckReady(ctx, wl, check, msgNoManagedResources, nil); err != nil {
@@ -190,11 +190,11 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	activeCDs, deletingCD := partitionCurrentComputeDomains(cdList.Items)
+	activeCDs, deletingCD := partitionCurrentComputeDomains(cds)
 	if len(activeCDs) > 0 {
 		// activeCDs is sorted oldest-first by partitionCurrentComputeDomains;
 		// keep activeCDs[0] and delete any extra unactivated duplicates.
-		if err := r.deleteDuplicateComputeDomains(ctx, activeCDs[1:]); err != nil {
+		if err := deleteDuplicateComputeDomains(ctx, r.client, activeCDs[1:]); err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.reconcileClaimTemplate(ctx, wl, check, activeCDs[0], selectedPodSets)
@@ -294,6 +294,61 @@ func (r *WorkloadReconciler) handleDuplicateChecks(
 	return nil
 }
 
+// createComputeDomain creates a ComputeDomain for wl with a unique generated name.
+// When a candidate name collides, it retries up to maxCreateAttempts times.
+func (r *WorkloadReconciler) createComputeDomain(ctx context.Context, wl *kueue.Workload) (*nvv1beta1.ComputeDomain, error) {
+	log := ctrl.LoggerFrom(ctx)
+	for range maxCreateAttempts {
+		name := computeDomainName(wl.Name, r.randSuffix())
+
+		existingRCT := &resourcev1.ResourceClaimTemplate{}
+		err := r.apiReader.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: name}, existingRCT)
+		if err == nil {
+			log.V(2).Info("Candidate ResourceClaimTemplate name already exists, retrying", "claimTemplate", name)
+			continue
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("checking existing ResourceClaimTemplate %q: %w", name, err)
+		}
+
+		cd := &nvv1beta1.ComputeDomain{
+			Name:      name,
+			Namespace: wl.Namespace,
+			Labels: map[string]string{
+				constants.WorkloadUIDLabel: string(wl.UID),
+			},
+			Spec: nvv1beta1.ComputeDomainSpec{
+				NumNodes: 0,
+				Channel: &nvv1beta1.ComputeDomainChannelSpec{
+					ResourceClaimTemplate: nvv1beta1.ComputeDomainResourceClaimTemplate{
+						Name: name,
+					},
+					AllocationMode: nvv1beta1.ComputeDomainChannelAllocationModeSingle,
+				},
+			},
+		}
+		if err := controllerutil.SetControllerReference(
+			wl,
+			cd,
+			r.client.Scheme(),
+			controllerutil.WithBlockOwnerDeletion(false),
+		); err != nil {
+			return nil, fmt.Errorf("setting controller reference on ComputeDomain %q: %w", name, err)
+		}
+
+		if err := r.client.Create(ctx, cd); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				log.V(2).Info("Candidate ComputeDomain name already exists, retrying", "computeDomain", name)
+				continue
+			}
+			return nil, fmt.Errorf("creating ComputeDomain %q: %w", name, err)
+		}
+		log.V(2).Info("Created ComputeDomain", "computeDomain", cd.Name)
+		return cd, nil
+	}
+	return nil, fmt.Errorf("%w after %d attempts", errComputeDomainNameCollision, maxCreateAttempts)
+}
+
 // reconcileClaimTemplate verifies the driver-created ResourceClaimTemplate for cd,
 // recreating cd on name collision or activating it and marking the check Ready once valid.
 func (r *WorkloadReconciler) reconcileClaimTemplate(
@@ -304,7 +359,7 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 	selectedPodSets []selectedPodSet,
 ) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
-	age := r.computeDomainAge(cd)
+	age := computeDomainAge(cd, r.clock.Now())
 	allowUncachedFallback := age >= r.claimTemplateTimeout
 	rct, err := r.getClaimTemplate(ctx, cd.Namespace, cd.Name, allowUncachedFallback)
 	if err != nil {
@@ -325,7 +380,7 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 			"expectedUID", cd.UID,
 			"actualUID", rctUID,
 		)
-		if err := r.client.Delete(ctx, cd); err != nil && !apierrors.IsNotFound(err) {
+		if _, err := deleteComputeDomain(ctx, r.client, cd); err != nil {
 			return ctrl.Result{}, fmt.Errorf("deleting colliding unactivated ComputeDomain %q: %w", cd.Name, err)
 		}
 		replacement, err := r.createComputeDomain(ctx, wl)

@@ -126,7 +126,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if r.teardownTimeout <= 0 {
-		_, err := r.deleteComputeDomain(ctx, cd)
+		_, err := r.deleteStaleComputeDomain(ctx, cd)
 		return ctrl.Result{}, err
 	}
 
@@ -142,7 +142,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if len(pods.Items) == 0 {
-		_, err := r.deleteComputeDomain(ctx, cd)
+		_, err := r.deleteStaleComputeDomain(ctx, cd)
 		return ctrl.Result{}, err
 	}
 
@@ -164,7 +164,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: remaining}, nil
 	}
 
-	deleted, err := r.deleteComputeDomain(ctx, cd)
+	deleted, err := r.deleteStaleComputeDomain(ctx, cd)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -286,23 +286,18 @@ func (r *CleanupReconciler) clearTeardownStart(ctx context.Context, cd *nvv1beta
 	return true, nil
 }
 
-// deleteComputeDomain deletes cd.
-// If cd.UID is not empty, deleteComputeDomain sets a UID precondition on the delete request.
-// If cd does not exist, deleteComputeDomain returns false and nil.
-// Otherwise, it returns true and nil on success.
-func (r *CleanupReconciler) deleteComputeDomain(ctx context.Context, cd *nvv1beta1.ComputeDomain) (bool, error) {
-	var opts []client.DeleteOption
-	if cd.UID != "" {
-		opts = append(opts, client.Preconditions{UID: &cd.UID})
-	}
-	if err := r.client.Delete(ctx, cd, opts...); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
+// deleteStaleComputeDomain deletes a stale ComputeDomain with a UID precondition.
+// If cd does not exist, deleteStaleComputeDomain returns false and nil.
+// Otherwise, it logs the deletion and returns true and nil.
+func (r *CleanupReconciler) deleteStaleComputeDomain(ctx context.Context, cd *nvv1beta1.ComputeDomain) (bool, error) {
+	deleted, err := deleteComputeDomain(ctx, r.client, cd)
+	if err != nil {
 		return false, fmt.Errorf("deleting stale ComputeDomain: %w", err)
 	}
-	ctrl.LoggerFrom(ctx).V(3).Info("Deleted stale ComputeDomain")
-	return true, nil
+	if deleted {
+		ctrl.LoggerFrom(ctx).V(3).Info("Deleted stale ComputeDomain")
+	}
+	return deleted, nil
 }
 
 // mapWorkloadToComputeDomains enqueues all active managed ComputeDomain objects
@@ -311,19 +306,14 @@ func (r *CleanupReconciler) mapWorkloadToComputeDomains(ctx context.Context, wl 
 	if wl == nil || wl.UID == "" {
 		return nil
 	}
-	var cdList nvv1beta1.ComputeDomainList
-	if err := r.client.List(
-		ctx,
-		&cdList,
-		client.InNamespace(wl.Namespace),
-		client.MatchingFields{computeDomainWorkloadUIDIndexKey: string(wl.UID)},
-	); err != nil {
+	cds, err := listComputeDomainsByWorkloadUID(ctx, r.client, wl.Namespace, wl.UID)
+	if err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "Failed to list ComputeDomains for Workload", "workloadUID", wl.UID)
 		return nil
 	}
-	reqs := make([]reconcile.Request, 0, len(cdList.Items))
-	for i := range cdList.Items {
-		cd := &cdList.Items[i]
+	reqs := make([]reconcile.Request, 0, len(cds))
+	for i := range cds {
+		cd := &cds[i]
 		if !cd.DeletionTimestamp.IsZero() {
 			continue
 		}
