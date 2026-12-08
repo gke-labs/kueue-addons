@@ -1,9 +1,13 @@
 # Adds namespace to all resources.
+# The manager reads its namespace from the downward API and its object names from the
+# replacements below. An overlay that changes the namespace or adds a prefix on top of
+# config/default does not update those three names or the webhook namespaceSelector value.
 namespace: kueue-addons-system
 
 # Value of this field is prepended to the
 # names of all resources, e.g. a deployment named
 # "wordpress" becomes "alices-wordpress".
+# The note on namespace above also applies to this field.
 namePrefix: kueue-compute-domain-
 
 # Labels to add to all resources and selectors.
@@ -16,10 +20,32 @@ resources:
 #- ../crd
 - ../rbac
 - ../manager
-# [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix including the one in
-# crd/kustomization.yaml
-#- ../webhook
-# [CERTMANAGER] To enable cert-manager, uncomment all sections with 'CERTMANAGER'. 'WEBHOOK' components are required.
+# [INTERNALCERT] Built-in webhook certificate rotator (enabled by default).
+# To use cert-manager instead, follow the [CERTMANAGER] steps below.
+- ../internalcert
+# [WEBHOOK] The Pod mutating webhook. It is enabled. Both certificate modes need every
+# [WEBHOOK] section in this file.
+- ../webhook
+# [CERTMANAGER] To let cert-manager issue the webhook serving certificate instead of the
+# built-in rotator, do all of these steps:
+#   1. Install cert-manager with its CA injector (cainjector) in the cluster before you
+#      apply this kustomization.
+#   2. In `resources`, comment out `- ../internalcert` and uncomment `- ../certmanager`.
+#   3. In `patches`, comment out the [INTERNALCERT] entry for manager_internalcert_patch.yaml
+#      (3 lines). This removes --enable-internal-cert-management, the four --internal-cert-*
+#      args, and the POD_NAMESPACE, WEBHOOK_SERVICE_NAME, WEBHOOK_SECRET_NAME and
+#      MUTATING_WEBHOOK_CONFIGURATION_NAME env entries from the manager container.
+#   4. In `replacements`, comment out the three [INTERNALCERT] blocks. Their targets (the env
+#      entries) and one source (the Secret) no longer exist, so `kustomize build` fails if
+#      they stay.
+#   5. In `replacements`, uncomment the four [CERTMANAGER] blocks: the two that copy the
+#      webhook Service name and namespace into the Certificate dnsNames, and the two
+#      labelled "DefaultingWebhook" that add the cert-manager.io/inject-ca-from annotation
+#      to the MutatingWebhookConfiguration (the Pod webhook is a mutating webhook).
+# Keep the `replacements:` key, the [WEBHOOK] namespaceSelector replacement, `- ../webhook`
+# and manager_webhook_patch.yaml as they are.
+# The render test in test/integration/manifests checks the built-in rotator mode. After this
+# switch it fails, so `make test-integration` fails until you adapt or skip that test.
 #- ../certmanager
 # [PROMETHEUS] To enable prometheus monitor, uncomment all sections with 'PROMETHEUS'.
 #- ../prometheus
@@ -29,6 +55,10 @@ resources:
 # Allow metrics traffic from pods in namespaces labeled 'metrics: enabled'.
 # Allow webhook traffic from all sources.
 #- ../network-policy
+
+configurations:
+# Keeps the manager ClusterRole's resourceNames in step with namePrefix on MutatingWebhookConfiguration.
+- webhook_name_reference.yaml
 
 # Uncomment the patches line if you enable Metrics
 patches:
@@ -45,15 +75,81 @@ patches:
 #  target:
 #    kind: Deployment
 
-# [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix including the one in
-# crd/kustomization.yaml
-#- path: manager_webhook_patch.yaml
-#  target:
-#    kind: Deployment
+# [WEBHOOK] Adds the webhook server port, the certificate volume and --webhook-cert-path
+# to the manager container. Both certificate modes need it.
+- path: manager_webhook_patch.yaml
+  target:
+    kind: Deployment
 
-# [CERTMANAGER] To enable cert-manager, uncomment all sections with 'CERTMANAGER' prefix.
-# Uncomment the following replacements to add the cert-manager CA injection annotations
-#replacements:
+# [INTERNALCERT] Enables the built-in certificate rotator on the manager container and
+# passes it the namespace and object names through env entries and --internal-cert-* args.
+# Comment out when switching to cert-manager.
+- path: manager_internalcert_patch.yaml
+  target:
+    kind: Deployment
+
+replacements:
+# [WEBHOOK] Excludes the controller namespace from the Pod webhook. Copies the rendered
+# namespace of the webhook Service over the literal in
+# ../webhook/namespace_selector_patch.yaml. Keep it in both certificate modes.
+- source:
+    kind: Service
+    version: v1
+    name: webhook-service
+    fieldPath: metadata.namespace
+  targets:
+    - select:
+        kind: MutatingWebhookConfiguration
+        name: mutating-webhook-configuration
+      fieldPaths:
+        - webhooks.[name=mpod.compute-domain.kueue-addons.gke.io].namespaceSelector.matchExpressions.[key=kubernetes.io/metadata.name].values.1
+
+# [INTERNALCERT] The next three blocks copy the rendered names of the webhook Service, the
+# certificate Secret and the MutatingWebhookConfiguration into the env placeholders that
+# manager_internalcert_patch.yaml adds. Comment out all three when switching to cert-manager.
+- source: # [INTERNALCERT] webhook Service name -> WEBHOOK_SERVICE_NAME
+    kind: Service
+    version: v1
+    name: webhook-service
+    fieldPath: metadata.name
+  targets:
+    - select:
+        kind: Deployment
+        group: apps
+        version: v1
+        name: controller-manager
+      fieldPaths:
+        - spec.template.spec.containers.[name=manager].env.[name=WEBHOOK_SERVICE_NAME].value
+- source: # [INTERNALCERT] certificate Secret name -> WEBHOOK_SECRET_NAME
+    kind: Secret
+    version: v1
+    name: webhook-server-cert
+    fieldPath: metadata.name
+  targets:
+    - select:
+        kind: Deployment
+        group: apps
+        version: v1
+        name: controller-manager
+      fieldPaths:
+        - spec.template.spec.containers.[name=manager].env.[name=WEBHOOK_SECRET_NAME].value
+- source: # [INTERNALCERT] MutatingWebhookConfiguration name -> MUTATING_WEBHOOK_CONFIGURATION_NAME
+    kind: MutatingWebhookConfiguration
+    group: admissionregistration.k8s.io
+    version: v1
+    name: mutating-webhook-configuration
+    fieldPath: metadata.name
+  targets:
+    - select:
+        kind: Deployment
+        group: apps
+        version: v1
+        name: controller-manager
+      fieldPaths:
+        - spec.template.spec.containers.[name=manager].env.[name=MUTATING_WEBHOOK_CONFIGURATION_NAME].value
+
+# [METRICS-WITH-CERTS] The next two blocks are for metrics certificates. The [CERTMANAGER]
+# webhook switch does not need them. Leave them commented.
 # - source: # Uncomment the following block to enable certificates for metrics
 #     kind: Service
 #     version: v1
@@ -114,7 +210,9 @@ patches:
 #         index: 1
 #         create: true
 
-# - source: # Uncomment the following block if you have any webhook
+# [CERTMANAGER] Uncomment the next two blocks for cert-manager. They write the webhook
+# Service name and namespace into both dnsNames of the serving Certificate.
+# - source: # [CERTMANAGER] Uncomment the following block if you have any webhook
 #     kind: Service
 #     version: v1
 #     name: webhook-service
@@ -132,7 +230,7 @@ patches:
 #         delimiter: '.'
 #         index: 0
 #         create: true
-# - source:
+# - source: # [CERTMANAGER]
 #     kind: Service
 #     version: v1
 #     name: webhook-service
@@ -182,7 +280,10 @@ patches:
 #         index: 1
 #         create: true
 
-# - source: # Uncomment the following block if you have a DefaultingWebhook (--defaulting )
+# [CERTMANAGER] Uncomment the next two blocks for cert-manager. The Pod webhook is a
+# mutating ("DefaultingWebhook") webhook, so these are the blocks that add the
+# cert-manager.io/inject-ca-from annotation to its MutatingWebhookConfiguration.
+# - source: # [CERTMANAGER] Uncomment the following block if you have a DefaultingWebhook (--defaulting )
 #     kind: Certificate
 #     group: cert-manager.io
 #     version: v1
@@ -197,7 +298,7 @@ patches:
 #         delimiter: '/'
 #         index: 0
 #         create: true
-# - source:
+# - source: # [CERTMANAGER]
 #     kind: Certificate
 #     group: cert-manager.io
 #     version: v1
