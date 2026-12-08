@@ -2,6 +2,10 @@
 
 `kueue-addons` hosts experimental controllers, ecosystem integrations, and scheduling evaluation tooling for [Kueue](https://github.com/kubernetes-sigs/kueue), the Kubernetes-native job queueing and batch workload orchestrator.
 
+## Components
+
+- **[`kueue-compute-domain-controller`](kueue-compute-domain-controller/README.md):** Kueue `AdmissionCheck` controller and Pod mutating webhook managing NVIDIA DRA `ComputeDomain` lifecycle and claim injection for GPU workloads.
+
 ## Planned Components
 
 - **Dynamic Quota Orchestration (DQO) capacity providers:** Experimental cluster and multi-cluster capacity controllers that dynamically adjust Kueue `ClusterQueue` quotas from live cluster and node state.

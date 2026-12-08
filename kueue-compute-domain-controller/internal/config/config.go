@@ -46,7 +46,7 @@ const (
 	minWebhookPort     = 1
 	maxWebhookPort     = 65535
 
-	defaultInternalCertNamespace       = "kueue-addons-system"
+	defaultInternalCertNamespace       = "kueue-compute-domain-system"
 	defaultInternalCertWebhookService  = "kueue-compute-domain-webhook-service"
 	defaultInternalCertWebhookSecret   = "kueue-compute-domain-webhook-server-cert"
 	defaultInternalCertMutatingWebhook = "kueue-compute-domain-mutating-webhook-configuration"

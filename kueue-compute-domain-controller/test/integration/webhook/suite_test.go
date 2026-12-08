@@ -51,7 +51,7 @@ import (
 const (
 	eventuallyTimeout    = 10 * time.Second
 	pollInterval         = 50 * time.Millisecond
-	controllerNamespace  = "kueue-addons-system"
+	controllerNamespace  = "kueue-compute-domain-system"
 	webhookConfigName    = "mutating-webhook-configuration"
 	podMutatingHookName  = "mpod.compute-domain.kueue-addons.gke.io"
 	renderedManifestName = "manifests.yaml"

@@ -2,7 +2,7 @@
 # The manager reads its namespace from the downward API and its object names from the
 # replacements below. An overlay that changes the namespace or adds a prefix on top of
 # config/default does not update those three names or the webhook namespaceSelector value.
-namespace: kueue-addons-system
+namespace: kueue-compute-domain-system
 
 # Value of this field is prepended to the
 # names of all resources, e.g. a deployment named
