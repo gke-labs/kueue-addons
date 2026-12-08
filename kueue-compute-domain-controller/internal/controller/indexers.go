@@ -32,6 +32,7 @@ const (
 	computeDomainWorkloadUIDIndexKey = "metadata.labels." + constants.WorkloadUIDLabel
 	computeDomainUIDIndexKey         = "metadata.uid"
 	workloadUIDIndexKey              = "metadata.uid"
+	workloadAdmissionCheckIndexKey   = "status.admissionChecks.name"
 	activePodComputeDomainIndexKey   = "activePod." + constants.PodComputeDomainLabel
 )
 
@@ -60,6 +61,14 @@ func SetupIndexers(ctx context.Context, indexer client.FieldIndexer) error {
 		indexWorkloadByUID,
 	); err != nil {
 		return fmt.Errorf("indexing Workload by UID: %w", err)
+	}
+	if err := indexer.IndexField(
+		ctx,
+		&kueue.Workload{},
+		workloadAdmissionCheckIndexKey,
+		indexWorkloadByAdmissionCheck,
+	); err != nil {
+		return fmt.Errorf("indexing Workload by AdmissionCheck name: %w", err)
 	}
 	if err := indexer.IndexField(
 		ctx,
@@ -97,6 +106,20 @@ func indexWorkloadByUID(obj client.Object) []string {
 		return nil
 	}
 	return []string{string(obj.GetUID())}
+}
+
+func indexWorkloadByAdmissionCheck(obj client.Object) []string {
+	wl, ok := obj.(*kueue.Workload)
+	if !ok || len(wl.Status.AdmissionChecks) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(wl.Status.AdmissionChecks))
+	for i := range wl.Status.AdmissionChecks {
+		if wl.Status.AdmissionChecks[i].Name != "" {
+			names = append(names, string(wl.Status.AdmissionChecks[i].Name))
+		}
+	}
+	return names
 }
 
 func indexActivePodByComputeDomain(obj client.Object) []string {

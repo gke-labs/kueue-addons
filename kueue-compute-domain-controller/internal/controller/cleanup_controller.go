@@ -27,6 +27,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -168,17 +169,30 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if deleted && r.recorder != nil && wl != nil {
-		r.recorder.Eventf(
-			wl,
-			cd,
-			corev1.EventTypeWarning,
-			eventReasonTeardownTimeout,
-			eventActionDeleteCD,
-			"Deleted stale ComputeDomain %s after teardown timeout %s with active Pods",
-			cd.Name,
-			r.teardownTimeout,
-		)
+	if deleted && r.recorder != nil {
+		if wl != nil {
+			r.recorder.Eventf(
+				wl,
+				cd,
+				corev1.EventTypeWarning,
+				eventReasonTeardownTimeout,
+				eventActionDeleteCD,
+				"Deleted stale ComputeDomain %s after teardown timeout %s with active Pods",
+				cd.Name,
+				r.teardownTimeout,
+			)
+		} else {
+			r.recorder.Eventf(
+				cd,
+				nil,
+				corev1.EventTypeWarning,
+				eventReasonTeardownTimeout,
+				eventActionDeleteCD,
+				"Deleted stale ComputeDomain %s after teardown timeout %s with active Pods",
+				cd.Name,
+				r.teardownTimeout,
+			)
+		}
 	}
 	return ctrl.Result{}, nil
 }
@@ -198,6 +212,12 @@ func (r *CleanupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&kueue.Workload{},
 			handler.TypedEnqueueRequestsFromMapFunc(r.mapWorkloadToComputeDomains),
 			workloadCleanupPredicate(),
+		)).
+		WatchesRawSource(source.Kind(
+			mgr.GetCache(),
+			&kueue.AdmissionCheck{},
+			handler.TypedEnqueueRequestsFromMapFunc(r.mapAdmissionCheckToComputeDomains),
+			cleanupAdmissionCheckPredicate(),
 		)).
 		WatchesRawSource(source.Kind(
 			mgr.GetCache(),
@@ -240,7 +260,7 @@ func (r *CleanupReconciler) findManagedAdmissionCheck(
 	}
 	var matched *kueue.AdmissionCheckState
 	for i := range ownedChecks {
-		state := &ownedChecks[i]
+		state := &ownedChecks[i].state
 		if state.State == kueue.CheckStateReady && slices.ContainsFunc(state.PodSetUpdates, func(psu kueue.PodSetUpdate) bool {
 			return psu.Labels[constants.PodComputeDomainLabel] == cdName
 		}) {
@@ -253,11 +273,12 @@ func (r *CleanupReconciler) findManagedAdmissionCheck(
 	return matched, nil
 }
 
-// recordTeardownStart writes now as an RFC3339Nano UTC timestamp in TeardownStartedAtAnnotation on cd.
+// recordTeardownStart writes now as an RFC3339Nano UTC timestamp in TeardownStartedAtAnnotation on cd
+// with optimistic locking.
 // If cd does not exist, recordTeardownStart returns false and nil.
 // Otherwise, it returns true and nil on success.
 func (r *CleanupReconciler) recordTeardownStart(ctx context.Context, cd *nvv1beta1.ComputeDomain, now time.Time) (bool, error) {
-	patch := client.MergeFrom(cd.DeepCopy())
+	patch := client.MergeFromWithOptions(cd.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if cd.Annotations == nil {
 		cd.Annotations = make(map[string]string, 1)
 	}
@@ -338,6 +359,37 @@ func (r *CleanupReconciler) mapPodToComputeDomain(_ context.Context, pod *corev1
 		Namespace: pod.Namespace,
 		Name:      cdName,
 	}}
+}
+
+// mapAdmissionCheckToComputeDomains enqueues active managed ComputeDomains for Workloads
+// referencing the deleted AdmissionCheck.
+func (r *CleanupReconciler) mapAdmissionCheckToComputeDomains(
+	ctx context.Context,
+	ac *kueue.AdmissionCheck,
+) []reconcile.Request {
+	if ac == nil || ac.Name == "" {
+		return nil
+	}
+	var wlList kueue.WorkloadList
+	if err := r.client.List(
+		ctx,
+		&wlList,
+		client.MatchingFields{workloadAdmissionCheckIndexKey: ac.Name},
+	); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Failed to list Workloads for AdmissionCheck", "admissionCheck", ac.Name)
+		return nil
+	}
+	seen := sets.New[reconcile.Request]()
+	var reqs []reconcile.Request
+	for i := range wlList.Items {
+		for _, req := range r.mapWorkloadToComputeDomains(ctx, &wlList.Items[i]) {
+			if !seen.Has(req) {
+				seen.Insert(req)
+				reqs = append(reqs, req)
+			}
+		}
+	}
+	return reqs
 }
 
 // isComputeDomainStale reports whether cd is stale for wl and check.
@@ -497,6 +549,24 @@ func podCleanupPredicate() predicate.TypedPredicate[*corev1.Pod] {
 				isPodActive(e.Object)
 		},
 		GenericFunc: func(event.TypedGenericEvent[*corev1.Pod]) bool {
+			return false
+		},
+	}
+}
+
+func cleanupAdmissionCheckPredicate() predicate.TypedPredicate[*kueue.AdmissionCheck] {
+	return predicate.TypedFuncs[*kueue.AdmissionCheck]{
+		CreateFunc: func(event.TypedCreateEvent[*kueue.AdmissionCheck]) bool {
+			return false
+		},
+		// spec.controllerName is immutable in Kueue, so an update can never orphan ComputeDomains.
+		UpdateFunc: func(event.TypedUpdateEvent[*kueue.AdmissionCheck]) bool {
+			return false
+		},
+		DeleteFunc: func(e event.TypedDeleteEvent[*kueue.AdmissionCheck]) bool {
+			return e.Object != nil && e.Object.Spec.ControllerName == constants.ControllerName
+		},
+		GenericFunc: func(event.TypedGenericEvent[*kueue.AdmissionCheck]) bool {
 			return false
 		},
 	}
