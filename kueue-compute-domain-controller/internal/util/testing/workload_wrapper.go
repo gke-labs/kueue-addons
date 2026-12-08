@@ -184,7 +184,7 @@ func (w *AdmissionWrapper) Obj() *kueue.Admission {
 func (w *AdmissionWrapper) PodSet(name kueue.PodSetReference, count int32) *AdmissionWrapper {
 	w.PodSetAssignments = append(w.PodSetAssignments, kueue.PodSetAssignment{
 		Name:  name,
-		Count: &count,
+		Count: new(count),
 	})
 	return w
 }

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -81,6 +82,7 @@ func (r *AdmissionCheckReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Reason:             conditionReasonActive,
 		Message:            conditionMessageActive,
 		ObservedGeneration: ac.Generation,
+		LastTransitionTime: metav1.Now(),
 	}
 	if ac.Spec.Parameters != nil {
 		newCondition.Status = metav1.ConditionFalse
@@ -88,31 +90,22 @@ func (r *AdmissionCheckReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		newCondition.Message = conditionMessageParametersNotSupported
 	}
 
-	currentCondition := apimeta.FindStatusCondition(ac.Status.Conditions, kueue.AdmissionCheckActive)
-	if currentCondition != nil &&
-		currentCondition.Status == newCondition.Status &&
-		currentCondition.Reason == newCondition.Reason &&
-		currentCondition.Message == newCondition.Message &&
-		currentCondition.ObservedGeneration == newCondition.ObservedGeneration {
+	conditions := slices.Clone(ac.Status.Conditions)
+	if !apimeta.SetStatusCondition(&conditions, newCondition) {
 		return ctrl.Result{}, nil
 	}
-
-	if currentCondition != nil && currentCondition.Status == newCondition.Status {
-		newCondition.LastTransitionTime = currentCondition.LastTransitionTime
-	} else {
-		newCondition.LastTransitionTime = metav1.Now()
-	}
+	updated := apimeta.FindStatusCondition(conditions, kueue.AdmissionCheckActive)
 
 	acApply := kueueac.AdmissionCheck(ac.Name).
 		WithStatus(kueueac.AdmissionCheckStatus().
 			WithConditions(
 				metaac.Condition().
-					WithType(newCondition.Type).
-					WithStatus(newCondition.Status).
-					WithObservedGeneration(newCondition.ObservedGeneration).
-					WithLastTransitionTime(newCondition.LastTransitionTime).
-					WithReason(newCondition.Reason).
-					WithMessage(newCondition.Message),
+					WithType(updated.Type).
+					WithStatus(updated.Status).
+					WithObservedGeneration(updated.ObservedGeneration).
+					WithLastTransitionTime(updated.LastTransitionTime).
+					WithReason(updated.Reason).
+					WithMessage(updated.Message),
 			))
 
 	if err := r.client.Status().Apply(
@@ -127,7 +120,7 @@ func (r *AdmissionCheckReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, fmt.Errorf("applying AdmissionCheck status: %w", err)
 	}
 
-	log.V(2).Info("Updated AdmissionCheck Active condition", "status", newCondition.Status, "reason", newCondition.Reason)
+	log.V(3).Info("Updated AdmissionCheck Active condition", "status", updated.Status, "reason", updated.Reason)
 	return ctrl.Result{}, nil
 }
 
@@ -147,11 +140,13 @@ func (r *AdmissionCheckReconciler) SetupWithManager(mgr ctrl.Manager) error {
 func admissionCheckPredicate() predicate.TypedPredicate[*kueue.AdmissionCheck] {
 	return predicate.TypedFuncs[*kueue.AdmissionCheck]{
 		CreateFunc: func(e event.TypedCreateEvent[*kueue.AdmissionCheck]) bool {
-			return e.Object.Spec.ControllerName == constants.ControllerName &&
+			return e.Object != nil &&
+				e.Object.Spec.ControllerName == constants.ControllerName &&
 				e.Object.DeletionTimestamp.IsZero()
 		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*kueue.AdmissionCheck]) bool {
-			return e.ObjectNew.Spec.ControllerName == constants.ControllerName &&
+			return e.ObjectNew != nil &&
+				e.ObjectNew.Spec.ControllerName == constants.ControllerName &&
 				e.ObjectNew.DeletionTimestamp.IsZero()
 		},
 		DeleteFunc: func(event.TypedDeleteEvent[*kueue.AdmissionCheck]) bool {

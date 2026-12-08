@@ -50,7 +50,7 @@ func SetupIndexers(ctx context.Context, indexer client.FieldIndexer) error {
 		ctx,
 		&nvv1beta1.ComputeDomain{},
 		computeDomainUIDIndexKey,
-		indexComputeDomainByUID,
+		indexByUID,
 	); err != nil {
 		return fmt.Errorf("indexing ComputeDomain by UID: %w", err)
 	}
@@ -58,7 +58,7 @@ func SetupIndexers(ctx context.Context, indexer client.FieldIndexer) error {
 		ctx,
 		&kueue.Workload{},
 		workloadUIDIndexKey,
-		indexWorkloadByUID,
+		indexByUID,
 	); err != nil {
 		return fmt.Errorf("indexing Workload by UID: %w", err)
 	}
@@ -93,15 +93,7 @@ func indexComputeDomainByWorkloadUID(obj client.Object) []string {
 	return []string{uid}
 }
 
-func indexComputeDomainByUID(obj client.Object) []string {
-	cd, ok := obj.(*nvv1beta1.ComputeDomain)
-	if !ok || cd.UID == "" {
-		return nil
-	}
-	return []string{string(cd.UID)}
-}
-
-func indexWorkloadByUID(obj client.Object) []string {
+func indexByUID(obj client.Object) []string {
 	if obj.GetUID() == "" {
 		return nil
 	}

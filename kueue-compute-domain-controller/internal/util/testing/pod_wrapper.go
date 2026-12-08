@@ -151,3 +151,9 @@ func (w *PodWrapper) EphemeralContainers(containers ...corev1.EphemeralContainer
 	w.Spec.EphemeralContainers = append(w.Spec.EphemeralContainers, containers...)
 	return w
 }
+
+// Phase sets status.phase on the Pod.
+func (w *PodWrapper) Phase(phase corev1.PodPhase) *PodWrapper {
+	w.Status.Phase = phase
+	return w
+}

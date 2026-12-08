@@ -27,12 +27,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 )
 
-// CacheOptions returns label-filtered informer cache options for managed ComputeDomain,
-// NVIDIA workload ResourceClaimTemplate, and labeled Pod objects.
+// CacheOptions returns label-filtered and stripped informer cache options for Workload,
+// managed ComputeDomain, NVIDIA workload ResourceClaimTemplate, and labeled Pod objects.
 // If cleanupResyncPeriod is greater than 0, CacheOptions sets SyncPeriod on ComputeDomain objects.
 func CacheOptions(cleanupResyncPeriod time.Duration) (cache.Options, error) {
 	managedCDReq, err := labels.NewRequirement(constants.WorkloadUIDLabel, selection.Exists, nil)
@@ -57,7 +58,8 @@ func CacheOptions(cleanupResyncPeriod time.Duration) (cache.Options, error) {
 	}
 
 	cdCache := cache.ByObject{
-		Label: labels.NewSelector().Add(*managedCDReq),
+		Label:     labels.NewSelector().Add(*managedCDReq),
+		Transform: stripComputeDomain,
 	}
 	if cleanupResyncPeriod > 0 {
 		cdCache.SyncPeriod = &cleanupResyncPeriod
@@ -65,9 +67,13 @@ func CacheOptions(cleanupResyncPeriod time.Duration) (cache.Options, error) {
 
 	return cache.Options{
 		ByObject: map[client.Object]cache.ByObject{
+			&kueue.Workload{}: {
+				Transform: stripWorkload,
+			},
 			&nvv1beta1.ComputeDomain{}: cdCache,
 			&resourcev1.ResourceClaimTemplate{}: {
-				Label: labels.NewSelector().Add(*rctDomainReq, *rctTargetReq),
+				Label:     labels.NewSelector().Add(*rctDomainReq, *rctTargetReq),
+				Transform: stripResourceClaimTemplate,
 			},
 			&corev1.Pod{}: {
 				Label:     labels.NewSelector().Add(*podReq),
@@ -75,6 +81,88 @@ func CacheOptions(cleanupResyncPeriod time.Duration) (cache.Options, error) {
 			},
 		},
 	}, nil
+}
+
+// stripWorkload removes Workload fields that neither reconciler reads before cache storage.
+// It keeps minimal metadata, PodSet names/counts with container resource requirements,
+// and status Conditions, Admission, and AdmissionChecks.
+func stripWorkload(obj any) (any, error) {
+	wl, ok := obj.(*kueue.Workload)
+	if !ok {
+		return obj, nil
+	}
+	strippedPodSets := make([]kueue.PodSet, 0, len(wl.Spec.PodSets))
+	for i := range wl.Spec.PodSets {
+		ps := &wl.Spec.PodSets[i]
+		strippedPodSets = append(strippedPodSets, kueue.PodSet{
+			Name:  ps.Name,
+			Count: ps.Count,
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					InitContainers: stripContainersForResources(ps.Template.Spec.InitContainers),
+					Containers:     stripContainersForResources(ps.Template.Spec.Containers),
+				},
+			},
+		})
+	}
+	wl.Spec = kueue.WorkloadSpec{
+		PodSets: strippedPodSets,
+	}
+	wl.Status = kueue.WorkloadStatus{
+		Conditions:      wl.Status.Conditions,
+		Admission:       wl.Status.Admission,
+		AdmissionChecks: wl.Status.AdmissionChecks,
+	}
+	wl.Labels = nil
+	wl.Annotations = nil
+	wl.ManagedFields = nil
+	wl.OwnerReferences = nil
+	wl.Finalizers = nil
+	return wl, nil
+}
+
+func stripContainersForResources(containers []corev1.Container) []corev1.Container {
+	if len(containers) == 0 {
+		return nil
+	}
+	out := make([]corev1.Container, 0, len(containers))
+	for i := range containers {
+		out = append(out, corev1.Container{
+			Name: containers[i].Name,
+			Resources: corev1.ResourceRequirements{
+				Limits:   containers[i].Resources.Limits,
+				Requests: containers[i].Resources.Requests,
+			},
+		})
+	}
+	return out
+}
+
+// stripComputeDomain removes ComputeDomain status (such as high-churn Status.Nodes)
+// and ManagedFields before cache storage.
+func stripComputeDomain(obj any) (any, error) {
+	cd, ok := obj.(*nvv1beta1.ComputeDomain)
+	if !ok {
+		return obj, nil
+	}
+	cd.Status = nvv1beta1.ComputeDomainStatus{}
+	cd.ManagedFields = nil
+	return cd, nil
+}
+
+// stripResourceClaimTemplate removes Spec, Annotations, ManagedFields, OwnerReferences,
+// and Finalizers from ResourceClaimTemplate objects before cache storage.
+func stripResourceClaimTemplate(obj any) (any, error) {
+	rct, ok := obj.(*resourcev1.ResourceClaimTemplate)
+	if !ok {
+		return obj, nil
+	}
+	rct.Spec = resourcev1.ResourceClaimTemplateSpec{}
+	rct.Annotations = nil
+	rct.ManagedFields = nil
+	rct.OwnerReferences = nil
+	rct.Finalizers = nil
+	return rct, nil
 }
 
 // stripPodForCleanup removes Pod fields that cleanup does not use before cache storage.

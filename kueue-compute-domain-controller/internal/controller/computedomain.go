@@ -25,10 +25,12 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 )
@@ -37,6 +39,44 @@ const (
 	maxComputeDomainNameLen = 63
 	computeDomainSuffixLen  = 5
 )
+
+type ownedAdmissionCheck struct {
+	state                 kueue.AdmissionCheckState
+	parametersUnsupported bool
+}
+
+// resolveOwnedChecks returns the AdmissionCheckState entries on wl whose AdmissionCheck
+// specifies this controller.
+// If an AdmissionCheck does not exist, resolveOwnedChecks skips it.
+func resolveOwnedChecks(ctx context.Context, c client.Client, wl *kueue.Workload) ([]ownedAdmissionCheck, error) {
+	var owned []ownedAdmissionCheck
+	for i := range wl.Status.AdmissionChecks {
+		checkState := wl.Status.AdmissionChecks[i]
+		ac := &kueue.AdmissionCheck{}
+		if err := c.Get(ctx, types.NamespacedName{Name: string(checkState.Name)}, ac); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, fmt.Errorf("getting AdmissionCheck %q: %w", checkState.Name, err)
+		}
+		if ac.Spec.ControllerName == constants.ControllerName {
+			owned = append(owned, ownedAdmissionCheck{
+				state:                 checkState,
+				parametersUnsupported: ac.Spec.Parameters != nil,
+			})
+		}
+	}
+	return owned, nil
+}
+
+// isEligibleWorkload reports whether wl is non-deleting, holds a quota reservation,
+// and is neither evicted nor finished.
+func isEligibleWorkload(wl *kueue.Workload) bool {
+	return wl.DeletionTimestamp.IsZero() &&
+		apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) &&
+		!apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) &&
+		!apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadFinished)
+}
 
 // listComputeDomainsByWorkloadUID returns all ComputeDomains in namespace that match uid.
 func listComputeDomainsByWorkloadUID(

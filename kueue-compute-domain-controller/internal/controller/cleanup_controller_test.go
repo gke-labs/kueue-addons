@@ -415,18 +415,12 @@ func TestCleanupReconciler(t *testing.T) {
 		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now).
 		AdmissionChecks(readyCheckForCD.Clone().Obj())
 
-	runningPod := &corev1.Pod{
-		Name:      testCleanupPodName,
-		Namespace: testCleanupNS,
-		Labels:    map[string]string{constants.PodComputeDomainLabel: testCleanupCDName},
-		Status:    corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	succeededPod := &corev1.Pod{
-		Name:      testCleanupPodName,
-		Namespace: testCleanupNS,
-		Labels:    map[string]string{constants.PodComputeDomainLabel: testCleanupCDName},
-		Status:    corev1.PodStatus{Phase: corev1.PodSucceeded},
-	}
+	runningPod := utiltesting.MakePod(testCleanupPodName, testCleanupNS).
+		Label(constants.PodComputeDomainLabel, testCleanupCDName).
+		Phase(corev1.PodRunning)
+	succeededPod := utiltesting.MakePod(testCleanupPodName, testCleanupNS).
+		Label(constants.PodComputeDomainLabel, testCleanupCDName).
+		Phase(corev1.PodSucceeded)
 
 	testCases := map[string]struct {
 		objects               []client.Object
@@ -567,7 +561,7 @@ func TestCleanupReconciler(t *testing.T) {
 						now.Add(-1*time.Minute).Format(time.RFC3339Nano),
 					).
 					Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:        teardownTimeout,
 			wantPatchCalls: 1,
@@ -627,7 +621,7 @@ func TestCleanupReconciler(t *testing.T) {
 		"stale ComputeDomain with zero timeout deletes immediately even with active Pod": {
 			objects: []client.Object{
 				baseCD.Clone().Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:     0,
 			wantDeleted: true,
@@ -637,7 +631,7 @@ func TestCleanupReconciler(t *testing.T) {
 				managedAC.Clone().Obj(),
 				baseWL.Clone().FinishedAt(now).Obj(),
 				baseCD.Clone().Obj(),
-				succeededPod.DeepCopy(),
+				succeededPod.Clone().Obj(),
 			},
 			timeout:     teardownTimeout,
 			wantDeleted: true,
@@ -647,7 +641,7 @@ func TestCleanupReconciler(t *testing.T) {
 				managedAC.Clone().Obj(),
 				baseWL.Clone().EvictedAt(now).Obj(),
 				baseCD.Clone().Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:               teardownTimeout,
 			wantResult:            ctrl.Result{RequeueAfter: teardownTimeout},
@@ -660,13 +654,11 @@ func TestCleanupReconciler(t *testing.T) {
 				managedAC.Clone().Obj(),
 				baseWL.Clone().EvictedAt(now).Obj(),
 				baseCD.Clone().Obj(),
-				succeededPod.DeepCopy(),
-				&corev1.Pod{
-					Name:      "worker-1",
-					Namespace: testCleanupNS,
-					Labels:    map[string]string{constants.PodComputeDomainLabel: testCleanupCDName},
-					Status:    corev1.PodStatus{Phase: corev1.PodRunning},
-				},
+				succeededPod.Clone().Obj(),
+				utiltesting.MakePod("worker-1", testCleanupNS).
+					Label(constants.PodComputeDomainLabel, testCleanupCDName).
+					Phase(corev1.PodRunning).
+					Obj(),
 			},
 			timeout:               teardownTimeout,
 			wantResult:            ctrl.Result{RequeueAfter: teardownTimeout},
@@ -682,7 +674,7 @@ func TestCleanupReconciler(t *testing.T) {
 					constants.TeardownStartedAtAnnotation,
 					now.Add(-2*time.Minute).Format(time.RFC3339Nano),
 				).Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:               teardownTimeout,
 			wantResult:            ctrl.Result{RequeueAfter: 3 * time.Minute},
@@ -696,7 +688,7 @@ func TestCleanupReconciler(t *testing.T) {
 					constants.TeardownStartedAtAnnotation,
 					now.Add(1*time.Minute).Format(time.RFC3339Nano),
 				).Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:               teardownTimeout,
 			wantResult:            ctrl.Result{RequeueAfter: teardownTimeout},
@@ -712,7 +704,7 @@ func TestCleanupReconciler(t *testing.T) {
 					constants.TeardownStartedAtAnnotation,
 					now.Add(-teardownTimeout).Format(time.RFC3339Nano),
 				).Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:     teardownTimeout,
 			wantDeleted: true,
@@ -726,7 +718,7 @@ func TestCleanupReconciler(t *testing.T) {
 					constants.TeardownStartedAtAnnotation,
 					now.Add(-teardownTimeout).Format(time.RFC3339Nano),
 				).Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:     teardownTimeout,
 			nilRecorder: true,
@@ -740,7 +732,7 @@ func TestCleanupReconciler(t *testing.T) {
 					constants.TeardownStartedAtAnnotation,
 					now.Add(-teardownTimeout).Format(time.RFC3339Nano),
 				).Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:               teardownTimeout,
 			deleteErr:             errDeleteFailed,
@@ -755,7 +747,7 @@ func TestCleanupReconciler(t *testing.T) {
 					constants.TeardownStartedAtAnnotation,
 					now.Add(-teardownTimeout).Format(time.RFC3339Nano),
 				).Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:               teardownTimeout,
 			deleteErr:             errCDNotFound,
@@ -767,7 +759,7 @@ func TestCleanupReconciler(t *testing.T) {
 					constants.TeardownStartedAtAnnotation,
 					now.Add(-teardownTimeout).Format(time.RFC3339Nano),
 				).Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:     teardownTimeout,
 			wantDeleted: true,
@@ -778,7 +770,7 @@ func TestCleanupReconciler(t *testing.T) {
 				managedAC.Clone().Obj(),
 				baseWL.Clone().EvictedAt(now).Obj(),
 				baseCD.Clone().Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:        teardownTimeout,
 			patchErr:       errCDNotFound,
@@ -788,7 +780,7 @@ func TestCleanupReconciler(t *testing.T) {
 		"transient patch error is returned": {
 			objects: []client.Object{
 				baseCD.Clone().Obj(),
-				runningPod.DeepCopy(),
+				runningPod.Clone().Obj(),
 			},
 			timeout:        teardownTimeout,
 			patchErr:       errPatchFailed,
@@ -828,7 +820,7 @@ func TestCleanupReconciler(t *testing.T) {
 				WithScheme(scheme).
 				WithObjects(tc.objects...).
 				WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainWorkloadUIDIndexKey, indexComputeDomainByWorkloadUID).
-				WithIndex(&kueue.Workload{}, workloadUIDIndexKey, indexWorkloadByUID).
+				WithIndex(&kueue.Workload{}, workloadUIDIndexKey, indexByUID).
 				WithIndex(&corev1.Pod{}, activePodComputeDomainIndexKey, indexActivePodByComputeDomain).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Get: func(
@@ -1129,6 +1121,55 @@ func TestCleanupComputeDomainPredicate(t *testing.T) {
 			objOld:    managed.Clone().Obj(),
 			objNew:    managed.Clone().Activated("10").ResourceVersion("2").Obj(),
 			want:      true,
+		},
+		"update valid initial teardown-started-at is ignored": {
+			eventKind: predicateEventUpdate,
+			objOld:    managed.Clone().Obj(),
+			objNew: managed.Clone().
+				Annotation(constants.TeardownStartedAtAnnotation, now.Format(time.RFC3339Nano)).
+				ResourceVersion("2").
+				Obj(),
+			want: false,
+		},
+		"update invalid teardown-started-at triggers": {
+			eventKind: predicateEventUpdate,
+			objOld:    managed.Clone().Obj(),
+			objNew: managed.Clone().
+				Annotation(constants.TeardownStartedAtAnnotation, "not-a-timestamp").
+				ResourceVersion("2").
+				Obj(),
+			want: true,
+		},
+		"update removed teardown-started-at triggers": {
+			eventKind: predicateEventUpdate,
+			objOld: managed.Clone().
+				Annotation(constants.TeardownStartedAtAnnotation, now.Format(time.RFC3339Nano)).
+				Obj(),
+			objNew: managed.Clone().ResourceVersion("2").Obj(),
+			want:   true,
+		},
+		"update modified teardown-started-at triggers": {
+			eventKind: predicateEventUpdate,
+			objOld: managed.Clone().
+				Annotation(constants.TeardownStartedAtAnnotation, now.Format(time.RFC3339Nano)).
+				Obj(),
+			objNew: managed.Clone().
+				Annotation(constants.TeardownStartedAtAnnotation, now.Add(time.Minute).Format(time.RFC3339Nano)).
+				ResourceVersion("2").
+				Obj(),
+			want: true,
+		},
+		"update unrelated annotation is ignored": {
+			eventKind: predicateEventUpdate,
+			objOld:    managed.Clone().Obj(),
+			objNew:    managed.Clone().Annotation("example.io/unrelated", "1").ResourceVersion("2").Obj(),
+			want:      false,
+		},
+		"update unrelated label is ignored": {
+			eventKind: predicateEventUpdate,
+			objOld:    managed.Clone().Obj(),
+			objNew:    managed.Clone().Label("example.io/unrelated", "1").ResourceVersion("2").Obj(),
+			want:      false,
 		},
 		"update status only is ignored": {
 			eventKind: predicateEventUpdate,

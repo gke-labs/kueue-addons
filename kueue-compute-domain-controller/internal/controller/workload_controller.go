@@ -22,19 +22,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -197,7 +198,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err != nil || !ok {
 			return ctrl.Result{}, err
 		}
-		log.V(2).Info("Delaying ComputeDomain creation until stale ComputeDomain is deleted", "computeDomain", staleCD.Name)
+		log.V(3).Info("Delaying ComputeDomain creation until stale ComputeDomain is deleted", "computeDomain", staleCD.Name)
 		return ctrl.Result{}, nil
 	}
 
@@ -212,7 +213,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err != nil || !applied {
 			return ctrl.Result{}, err
 		}
-		log.V(2).Info("Marked AdmissionCheck Ready without ComputeDomain because no PodSets request managed resources", "admissionCheck", check.Name)
+		log.V(3).Info("Marked AdmissionCheck Ready without ComputeDomain because no PodSets request managed resources", "admissionCheck", check.Name)
 		return ctrl.Result{}, nil
 	}
 
@@ -236,35 +237,6 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
-}
-
-type ownedAdmissionCheck struct {
-	state                 kueue.AdmissionCheckState
-	parametersUnsupported bool
-}
-
-// resolveOwnedChecks returns the AdmissionCheckState entries on wl whose AdmissionCheck
-// specifies this controller.
-// If an AdmissionCheck does not exist, resolveOwnedChecks skips it.
-func resolveOwnedChecks(ctx context.Context, c client.Client, wl *kueue.Workload) ([]ownedAdmissionCheck, error) {
-	var owned []ownedAdmissionCheck
-	for i := range wl.Status.AdmissionChecks {
-		checkState := wl.Status.AdmissionChecks[i]
-		ac := &kueue.AdmissionCheck{}
-		if err := c.Get(ctx, types.NamespacedName{Name: string(checkState.Name)}, ac); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return nil, fmt.Errorf("getting AdmissionCheck %q: %w", checkState.Name, err)
-		}
-		if ac.Spec.ControllerName == constants.ControllerName {
-			owned = append(owned, ownedAdmissionCheck{
-				state:                 checkState,
-				parametersUnsupported: ac.Spec.Parameters != nil,
-			})
-		}
-	}
-	return owned, nil
 }
 
 func deleteActiveUnactivatedComputeDomains(
@@ -327,7 +299,7 @@ func (r *WorkloadReconciler) handleDuplicateChecks(
 			return err
 		}
 	}
-	ctrl.LoggerFrom(ctx).V(2).Info(
+	ctrl.LoggerFrom(ctx).V(3).Info(
 		"Keeping duplicate AdmissionChecks Pending",
 		"admissionCheckCount", len(ownedChecks),
 	)
@@ -356,7 +328,7 @@ func (r *WorkloadReconciler) createComputeDomain(ctx context.Context, wl *kueue.
 		existingRCT := &resourcev1.ResourceClaimTemplate{}
 		err := r.apiReader.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: name}, existingRCT)
 		if err == nil {
-			log.V(2).Info("Candidate ResourceClaimTemplate name already exists, retrying", "claimTemplate", name)
+			log.V(4).Info("Candidate ResourceClaimTemplate name already exists, retrying", "claimTemplate", name)
 			continue
 		}
 		if !apierrors.IsNotFound(err) {
@@ -390,12 +362,12 @@ func (r *WorkloadReconciler) createComputeDomain(ctx context.Context, wl *kueue.
 
 		if err := r.client.Create(ctx, cd); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				log.V(2).Info("Candidate ComputeDomain name already exists, retrying", "computeDomain", name)
+				log.V(4).Info("Candidate ComputeDomain name already exists, retrying", "computeDomain", name)
 				continue
 			}
 			return nil, fmt.Errorf("creating ComputeDomain %q: %w", name, err)
 		}
-		log.V(2).Info("Created ComputeDomain", "computeDomain", cd.Name)
+		log.V(3).Info("Created ComputeDomain", "computeDomain", cd.Name)
 		return cd, nil
 	}
 	return nil, fmt.Errorf("%w after %d attempts", errComputeDomainNameCollision, maxCreateAttempts)
@@ -428,7 +400,7 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 	uidMismatch := rctUID == "" || rctUID != string(cd.UID)
 	if uidMismatch || !rct.DeletionTimestamp.IsZero() {
 		if uidMismatch {
-			log.V(2).Info(
+			log.V(3).Info(
 				"ResourceClaimTemplate UID does not match ComputeDomain, recreating with new name",
 				"computeDomain", cd.Name,
 				"expectedUID", cd.UID,
@@ -450,8 +422,7 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 		}
 		if check.Message != "" {
 			msg := fmt.Sprintf("Waiting for ResourceClaimTemplate %q", replacement.Name)
-			ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
-			if err != nil || !ok {
+			if _, err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -486,6 +457,8 @@ func (r *WorkloadReconciler) getClaimTemplate(
 
 // handleMissingClaimTemplate updates the Pending check message, emits a Warning event
 // once per message change, and requeues after claimTemplateTimeout.
+// If the status write did not apply (Workload deleted or 409 Conflict), it keeps the
+// fallback timer without emitting an event.
 func (r *WorkloadReconciler) handleMissingClaimTemplate(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -495,8 +468,11 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 	msg := fmt.Sprintf("ResourceClaimTemplate %q for ComputeDomain %q has not been created yet", cd.Name, cd.Name)
 	changed := check.Message != msg
 	ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
-	if err != nil || !ok {
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if !ok {
+		return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 	}
 	if changed && r.recorder != nil {
 		r.recorder.Eventf(
@@ -509,7 +485,7 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 			msg,
 		)
 	}
-	ctrl.LoggerFrom(ctx).V(2).Info("ResourceClaimTemplate still missing for ComputeDomain", "computeDomain", cd.Name)
+	ctrl.LoggerFrom(ctx).V(3).Info("ResourceClaimTemplate still missing for ComputeDomain", "computeDomain", cd.Name)
 	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 }
 
@@ -563,7 +539,7 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 	if err != nil || !applied {
 		return err
 	}
-	ctrl.LoggerFrom(ctx).V(2).Info(
+	ctrl.LoggerFrom(ctx).V(3).Info(
 		"Activated ComputeDomain and marked AdmissionCheck Ready",
 		"admissionCheck", check.Name,
 		"computeDomain", cd.Name,
@@ -573,7 +549,7 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 }
 
 // updatePendingCheckMessage keeps check Pending with message via SSA when it has drifted.
-// It returns false with nil error only if the Workload was deleted concurrently.
+// It returns false with nil error when the Workload was deleted or conflicted concurrently.
 func (r *WorkloadReconciler) updatePendingCheckMessage(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -592,7 +568,15 @@ func (r *WorkloadReconciler) updatePendingCheckMessage(
 		WithState(kueue.CheckStatePending).
 		WithLastTransitionTime(transitionTime).
 		WithMessage(message)
-	return r.applyCheckState(ctx, wl, checkApply)
+	applied, err := r.applyCheckState(ctx, wl, checkApply)
+	if err != nil {
+		if apierrors.IsConflict(err) {
+			ctrl.LoggerFrom(ctx).V(4).Info("Conflict updating Pending AdmissionCheck message, skipping", "admissionCheck", check.Name)
+			return false, nil
+		}
+		return false, err
+	}
+	return applied, nil
 }
 
 // markCheckReady sets check Ready with message and optional PodSetUpdates via SSA.
@@ -710,8 +694,8 @@ func selectManagedPodSets(wl *kueue.Workload, managedResources sets.Set[corev1.R
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
 		effectiveCount := ps.Count
-		if psa, ok := assignments[ps.Name]; ok && psa.Count != nil {
-			effectiveCount = *psa.Count
+		if psa, ok := assignments[ps.Name]; ok {
+			effectiveCount = ptr.Deref(psa.Count, ps.Count)
 		}
 		if effectiveCount <= 0 {
 			continue
@@ -731,69 +715,42 @@ func selectManagedPodSets(wl *kueue.Workload, managedResources sets.Set[corev1.R
 func managedContainerNames(podSpec *corev1.PodSpec, managedResources sets.Set[corev1.ResourceName]) []string {
 	var names []string
 	seen := sets.New[string]()
-	for i := range podSpec.InitContainers {
-		c := &podSpec.InitContainers[i]
-		if containerUsesManagedResource(c, managedResources) && !seen.Has(c.Name) {
-			seen.Insert(c.Name)
-			names = append(names, c.Name)
-		}
-	}
-	for i := range podSpec.Containers {
-		c := &podSpec.Containers[i]
-		if containerUsesManagedResource(c, managedResources) && !seen.Has(c.Name) {
-			seen.Insert(c.Name)
-			names = append(names, c.Name)
+	for _, containers := range [2][]corev1.Container{podSpec.InitContainers, podSpec.Containers} {
+		for i := range containers {
+			c := &containers[i]
+			if containerUsesManagedResource(c, managedResources) && !seen.Has(c.Name) {
+				seen.Insert(c.Name)
+				names = append(names, c.Name)
+			}
 		}
 	}
 	return names
 }
 
 func containerUsesManagedResource(c *corev1.Container, managedResources sets.Set[corev1.ResourceName]) bool {
-	for resName, qty := range c.Resources.Requests {
-		if managedResources.Has(resName) && qty.Sign() > 0 {
-			return true
-		}
-	}
-	for resName, qty := range c.Resources.Limits {
-		if managedResources.Has(resName) && qty.Sign() > 0 {
-			return true
+	for _, list := range [2]corev1.ResourceList{c.Resources.Requests, c.Resources.Limits} {
+		for resName, qty := range list {
+			if managedResources.Has(resName) && qty.Sign() > 0 {
+				return true
+			}
 		}
 	}
 	return false
-}
-
-func isEligibleWorkload(wl *kueue.Workload) bool {
-	if !wl.DeletionTimestamp.IsZero() {
-		return false
-	}
-	if !apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) {
-		return false
-	}
-	if apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) {
-		return false
-	}
-	if apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadFinished) {
-		return false
-	}
-	return true
 }
 
 func hasPendingAdmissionCheck(wl *kueue.Workload) bool {
-	for i := range wl.Status.AdmissionChecks {
-		if wl.Status.AdmissionChecks[i].State == kueue.CheckStatePending {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(wl.Status.AdmissionChecks, func(check kueue.AdmissionCheckState) bool {
+		return check.State == kueue.CheckStatePending
+	})
 }
 
 func workloadPredicate() predicate.TypedPredicate[*kueue.Workload] {
 	return predicate.TypedFuncs[*kueue.Workload]{
 		CreateFunc: func(e event.TypedCreateEvent[*kueue.Workload]) bool {
-			return isEligibleWorkload(e.Object) && hasPendingAdmissionCheck(e.Object)
+			return e.Object != nil && isEligibleWorkload(e.Object) && hasPendingAdmissionCheck(e.Object)
 		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*kueue.Workload]) bool {
-			return isEligibleWorkload(e.ObjectNew) && hasPendingAdmissionCheck(e.ObjectNew)
+			return e.ObjectNew != nil && isEligibleWorkload(e.ObjectNew) && hasPendingAdmissionCheck(e.ObjectNew)
 		},
 		DeleteFunc: func(event.TypedDeleteEvent[*kueue.Workload]) bool {
 			return false

@@ -217,14 +217,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 
-		pod := &corev1.Pod{
-			Name:      "worker-0",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-0", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
