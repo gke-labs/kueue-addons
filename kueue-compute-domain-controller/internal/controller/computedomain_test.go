@@ -24,7 +24,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,107 +33,6 @@ import (
 
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
-
-func TestDeleteComputeDomain(t *testing.T) {
-	const (
-		ns     = "default"
-		cdName = "helper-cd-1"
-		cdUID  = types.UID("helper-cd-uid-1")
-	)
-	errDeleteFailed := errors.New("delete failed")
-	baseCD := utiltesting.MakeComputeDomain(cdName, ns).UID(cdUID)
-	wantUID := cdUID
-
-	testCases := map[string]struct {
-		objects           []client.Object
-		target            *nvv1beta1.ComputeDomain
-		deleteErr         error
-		wantDeleted       bool
-		wantErr           error
-		wantPreconditions *metav1.Preconditions
-		wantRemaining     []string
-	}{
-		"deletes ComputeDomain with UID precondition when UID is set": {
-			objects:           []client.Object{baseCD.Clone().Obj()},
-			target:            baseCD.Clone().Obj(),
-			wantDeleted:       true,
-			wantPreconditions: &metav1.Preconditions{UID: &wantUID},
-		},
-		"deletes ComputeDomain without UID precondition when UID is empty": {
-			objects:     []client.Object{utiltesting.MakeComputeDomain("cd-no-uid", ns).Obj()},
-			target:      utiltesting.MakeComputeDomain("cd-no-uid", ns).Obj(),
-			wantDeleted: true,
-		},
-		"returns false and nil when ComputeDomain is NotFound": {
-			target:            baseCD.Clone().Obj(),
-			wantDeleted:       false,
-			wantPreconditions: &metav1.Preconditions{UID: &wantUID},
-		},
-		"returns error when delete fails": {
-			objects:           []client.Object{baseCD.Clone().Obj()},
-			target:            baseCD.Clone().Obj(),
-			deleteErr:         errDeleteFailed,
-			wantDeleted:       false,
-			wantErr:           errDeleteFailed,
-			wantPreconditions: &metav1.Preconditions{UID: &wantUID},
-			wantRemaining:     []string{cdName},
-		},
-	}
-
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			if err := nvv1beta1.AddToScheme(scheme); err != nil {
-				t.Fatalf("failed to add nvv1beta1 scheme: %v", err)
-			}
-
-			var gotPreconditions *metav1.Preconditions
-			fakeClient := fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(tc.objects...).
-				WithInterceptorFuncs(interceptor.Funcs{
-					Delete: func(
-						ctx context.Context,
-						c client.WithWatch,
-						obj client.Object,
-						opts ...client.DeleteOption,
-					) error {
-						var deleteOpts client.DeleteOptions
-						deleteOpts.ApplyOptions(opts)
-						gotPreconditions = deleteOpts.Preconditions
-						if tc.deleteErr != nil {
-							return tc.deleteErr
-						}
-						return c.Delete(ctx, obj, opts...)
-					},
-				}).
-				Build()
-
-			gotDeleted, gotErr := deleteComputeDomain(t.Context(), fakeClient, tc.target)
-			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
-				t.Fatalf("unexpected deleteComputeDomain() error (-want,+got):\n%s", diff)
-			}
-			if gotDeleted != tc.wantDeleted {
-				t.Errorf("deleteComputeDomain() deleted = %v, want %v", gotDeleted, tc.wantDeleted)
-			}
-			if diff := cmp.Diff(tc.wantPreconditions, gotPreconditions); diff != "" {
-				t.Errorf("unexpected Delete() preconditions (-want,+got):\n%s", diff)
-			}
-
-			gotList := &nvv1beta1.ComputeDomainList{}
-			if err := fakeClient.List(t.Context(), gotList, client.InNamespace(ns)); err != nil {
-				t.Fatalf("failed to list ComputeDomains: %v", err)
-			}
-			gotNames := make([]string, 0, len(gotList.Items))
-			for i := range gotList.Items {
-				gotNames = append(gotNames, gotList.Items[i].Name)
-			}
-			if diff := cmp.Diff(tc.wantRemaining, gotNames, cmpopts.EquateEmpty()); diff != "" {
-				t.Errorf("unexpected remaining ComputeDomains (-want,+got):\n%s", diff)
-			}
-		})
-	}
-}
 
 func TestListComputeDomainsByWorkloadUID(t *testing.T) {
 	const (
@@ -243,6 +141,7 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 
 	active1 := utiltesting.MakeComputeDomain(cdName1, ns).UID(uid1)
 	active2 := utiltesting.MakeComputeDomain(cdName2, ns).UID(uid2)
+	noUID := utiltesting.MakeComputeDomain("active-cd-no-uid", ns)
 	deleting := utiltesting.MakeComputeDomain(cdDel, ns).
 		UID(uidDel).
 		Finalizers("test/finalizer").
@@ -269,6 +168,14 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 			},
 			wantRemaining:  []string{cdDel},
 			wantDeletedUID: []types.UID{uid1, uid2},
+		},
+		"deletes ComputeDomain without UID precondition when UID is empty": {
+			objects: []client.Object{
+				noUID.Clone().Obj(),
+			},
+			targets: []*nvv1beta1.ComputeDomain{
+				noUID.Clone().Obj(),
+			},
 		},
 		"ignores NotFound and deletes remaining active ComputeDomains": {
 			objects: []client.Object{
