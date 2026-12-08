@@ -9,8 +9,9 @@ metadata:
 # Skill: Code Style
 
 Use this when reviewing a diff for naming, convention, and stylistic violations against
-the surrounding code. The goal is consistency with the existing package and
+the surrounding code. The goal is consistency with the existing package,
 [Kueue Coding Guidelines](https://github.com/kubernetes-sigs/kueue/blob/main/site/content/en/community/contribution_guidelines/coding_guidelines.md),
+and [Kueue Logging Policy](https://github.com/kubernetes-sigs/kueue/blob/main/site/content/en/community/contribution_guidelines/logging_policy.md),
 not the reviewer's personal taste.
 
 ## Rules

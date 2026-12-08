@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller_test
+package cleanup_test
 
 import (
 	"context"
@@ -23,10 +23,9 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -41,18 +40,26 @@ import (
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
 )
 
-const integrationClaimTemplateTimeout = 2 * time.Second
-
-var (
-	k8sClient client.Client
-	testEnv   *envtest.Environment
-	cancelMgr context.CancelFunc
-	mgrDone   chan struct{}
+const (
+	eventuallyTimeout          = 10 * time.Second
+	consistentlyDuration       = 250 * time.Millisecond
+	pollInterval               = 50 * time.Millisecond
+	integrationTeardownTimeout = 4 * time.Second
 )
 
-func TestControllerIntegration(t *testing.T) {
+var (
+	restCfg    *rest.Config
+	testScheme *runtime.Scheme
+	k8sClient  client.Client
+	mgrClient  client.Client
+	testEnv    *envtest.Environment
+	cancelMgr  context.CancelFunc
+	mgrDone    chan struct{}
+)
+
+func TestCleanupIntegration(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
-	ginkgo.RunSpecs(t, "Controller Integration Suite")
+	ginkgo.RunSpecs(t, "Cleanup Controller Integration Suite")
 }
 
 var _ = ginkgo.BeforeSuite(func() {
@@ -60,7 +67,6 @@ var _ = ginkgo.BeforeSuite(func() {
 
 	kueueCRDDir, err := utils.KueueCRDDir()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
 	computeDomainCRDDir, err := utils.ComputeDomainCRDDir()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -69,39 +75,37 @@ var _ = ginkgo.BeforeSuite(func() {
 		ErrorIfCRDPathMissing: true,
 	}
 
-	cfg, err := testEnv.Start()
+	restCfg, err = testEnv.Start()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	gomega.Expect(cfg).NotTo(gomega.BeNil())
+	gomega.Expect(restCfg).NotTo(gomega.BeNil())
 
-	scheme := runtime.NewScheme()
-	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())
-	gomega.Expect(kueue.AddToScheme(scheme)).To(gomega.Succeed())
-	gomega.Expect(nvv1beta1.AddToScheme(scheme)).To(gomega.Succeed())
+	testScheme = runtime.NewScheme()
+	gomega.Expect(clientgoscheme.AddToScheme(testScheme)).To(gomega.Succeed())
+	gomega.Expect(kueue.AddToScheme(testScheme)).To(gomega.Succeed())
+	gomega.Expect(nvv1beta1.AddToScheme(testScheme)).To(gomega.Succeed())
 
-	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	cacheOpts, err := controller.CacheOptions()
+	k8sClient, err = client.New(restCfg, client.Options{Scheme: testScheme})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:  scheme,
+	cacheOpts, err := controller.CacheOptions(0)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+		Scheme:  testScheme,
 		Cache:   cacheOpts,
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	mgrClient = mgr.GetClient()
 
 	var mgrCtx context.Context
 	mgrCtx, cancelMgr = context.WithCancel(context.Background())
 
 	gomega.Expect(controller.SetupIndexers(mgrCtx, mgr.GetFieldIndexer())).To(gomega.Succeed())
-	gomega.Expect(controller.NewAdmissionCheckReconciler(mgr.GetClient()).SetupWithManager(mgr)).To(gomega.Succeed())
-	gomega.Expect(controller.NewWorkloadReconciler(
+	gomega.Expect(controller.NewCleanupReconciler(
 		mgr.GetClient(),
-		mgr.GetAPIReader(),
 		mgr.GetEventRecorder(constants.ControllerName),
-		sets.New[corev1.ResourceName]("nvidia.com/gpu"),
-		controller.WithClaimTemplateTimeout(integrationClaimTemplateTimeout),
+		controller.WithTeardownTimeout(integrationTeardownTimeout),
 	).SetupWithManager(mgr)).To(gomega.Succeed())
 
 	mgrDone = make(chan struct{})

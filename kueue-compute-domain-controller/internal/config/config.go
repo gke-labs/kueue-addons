@@ -36,11 +36,16 @@ const (
 	defaultTeardownTimeout = 5 * time.Minute
 	minTeardownTimeout     = time.Duration(0)
 	maxTeardownTimeout     = time.Hour
+
+	defaultCleanupResyncPeriod = 10 * time.Minute
+	minCleanupResyncPeriod     = time.Minute
+	maxCleanupResyncPeriod     = 24 * time.Hour
 )
 
 var (
-	errInvalidManagedResources = errors.New("invalid --managed-resources")
-	errInvalidTeardownTimeout  = errors.New("invalid --teardown-timeout")
+	errInvalidManagedResources    = errors.New("invalid --managed-resources")
+	errInvalidTeardownTimeout     = errors.New("invalid --teardown-timeout")
+	errInvalidCleanupResyncPeriod = errors.New("invalid --cleanup-resync-period")
 )
 
 // Config holds the runtime configuration for the ComputeDomain controller.
@@ -55,6 +60,9 @@ type Config struct {
 	// TeardownTimeout is the maximum duration to wait for workload pods to stop before
 	// deleting a stale ComputeDomain. Zero skips the active-pod check and deletes immediately.
 	TeardownTimeout time.Duration
+
+	// CleanupResyncPeriod is the periodic resync interval for managed ComputeDomain objects.
+	CleanupResyncPeriod time.Duration
 }
 
 // New returns a Config initialized with default values.
@@ -62,6 +70,7 @@ func New() *Config {
 	return &Config{
 		managedResourcesRaw: defaultManagedResources,
 		TeardownTimeout:     defaultTeardownTimeout,
+		CleanupResyncPeriod: defaultCleanupResyncPeriod,
 	}
 }
 
@@ -80,6 +89,12 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		c.TeardownTimeout,
 		"Maximum wait for workload pods to stop before deleting a stale ComputeDomain (0s to 1h). "+
 			"Set to 0s to skip the active-pod check and delete immediately.",
+	)
+	fs.DurationVar(
+		&c.CleanupResyncPeriod,
+		"cleanup-resync-period",
+		c.CleanupResyncPeriod,
+		"Periodic resync interval for managed ComputeDomain objects (1m to 24h).",
 	)
 }
 
@@ -100,6 +115,16 @@ func (c *Config) Validate() error {
 			minTeardownTimeout,
 			maxTeardownTimeout,
 			c.TeardownTimeout,
+		))
+	}
+
+	if c.CleanupResyncPeriod < minCleanupResyncPeriod || c.CleanupResyncPeriod > maxCleanupResyncPeriod {
+		allErrs = append(allErrs, fmt.Errorf(
+			"%w: must be between %s and %s, got %s",
+			errInvalidCleanupResyncPeriod,
+			minCleanupResyncPeriod,
+			maxCleanupResyncPeriod,
+			c.CleanupResyncPeriod,
 		))
 	}
 

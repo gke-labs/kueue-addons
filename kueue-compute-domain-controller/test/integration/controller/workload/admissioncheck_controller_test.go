@@ -14,11 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller_test
+package workload_test
 
 import (
-	"time"
-
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -31,12 +29,6 @@ import (
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
-)
-
-const (
-	eventuallyTimeout    = 10 * time.Second
-	consistentlyDuration = 250 * time.Millisecond
-	pollInterval         = 50 * time.Millisecond
 )
 
 var _ = ginkgo.Describe("AdmissionCheckReconciler", func() {

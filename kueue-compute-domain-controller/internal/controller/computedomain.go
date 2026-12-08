@@ -19,19 +19,16 @@ package controller
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
-	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
-	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 )
@@ -39,84 +36,66 @@ import (
 const (
 	maxComputeDomainNameLen = 63
 	computeDomainSuffixLen  = 5
-	maxCreateAttempts       = 5
 )
 
-var errComputeDomainNameCollision = errors.New("failed to allocate unique ComputeDomain name")
-
-func (r *WorkloadReconciler) createComputeDomain(ctx context.Context, wl *kueue.Workload) (*nvv1beta1.ComputeDomain, error) {
-	log := ctrl.LoggerFrom(ctx)
-	for range maxCreateAttempts {
-		name := computeDomainName(wl.Name, r.randSuffix())
-
-		existingRCT := &resourcev1.ResourceClaimTemplate{}
-		err := r.apiReader.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: name}, existingRCT)
-		if err == nil {
-			log.V(2).Info("Candidate ResourceClaimTemplate name already exists, retrying", "claimTemplate", name)
-			continue
-		}
-		if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("checking existing ResourceClaimTemplate %q: %w", name, err)
-		}
-
-		cd := &nvv1beta1.ComputeDomain{
-			Name:      name,
-			Namespace: wl.Namespace,
-			Labels: map[string]string{
-				constants.WorkloadUIDLabel: string(wl.UID),
-			},
-			Spec: nvv1beta1.ComputeDomainSpec{
-				NumNodes: 0,
-				Channel: &nvv1beta1.ComputeDomainChannelSpec{
-					ResourceClaimTemplate: nvv1beta1.ComputeDomainResourceClaimTemplate{
-						Name: name,
-					},
-					AllocationMode: nvv1beta1.ComputeDomainChannelAllocationModeSingle,
-				},
-			},
-		}
-		if err := controllerutil.SetControllerReference(
-			wl,
-			cd,
-			r.client.Scheme(),
-			controllerutil.WithBlockOwnerDeletion(false),
-		); err != nil {
-			return nil, fmt.Errorf("setting controller reference on ComputeDomain %q: %w", name, err)
-		}
-
-		if err := r.client.Create(ctx, cd); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				log.V(2).Info("Candidate ComputeDomain name already exists, retrying", "computeDomain", name)
-				continue
-			}
-			return nil, fmt.Errorf("creating ComputeDomain %q: %w", name, err)
-		}
-		log.V(2).Info("Created ComputeDomain", "computeDomain", cd.Name)
-		return cd, nil
+// listComputeDomainsByWorkloadUID returns all ComputeDomains in namespace that match uid.
+func listComputeDomainsByWorkloadUID(
+	ctx context.Context,
+	c client.Client,
+	namespace string,
+	uid types.UID,
+) ([]nvv1beta1.ComputeDomain, error) {
+	var cdList nvv1beta1.ComputeDomainList
+	if err := c.List(
+		ctx,
+		&cdList,
+		client.InNamespace(namespace),
+		client.MatchingFields{computeDomainWorkloadUIDIndexKey: string(uid)},
+	); err != nil {
+		return nil, fmt.Errorf("listing ComputeDomains for Workload: %w", err)
 	}
-	return nil, fmt.Errorf("%w after %d attempts", errComputeDomainNameCollision, maxCreateAttempts)
+	return cdList.Items, nil
 }
 
-func (r *WorkloadReconciler) deleteUnactivatedComputeDomains(ctx context.Context, cds []nvv1beta1.ComputeDomain) error {
-	for i := range cds {
-		cd := &cds[i]
+// deleteComputeDomain deletes cd.
+// If cd.UID is not empty, deleteComputeDomain sets a UID precondition on the delete request.
+// If cd does not exist, deleteComputeDomain returns false and nil.
+// Otherwise, it returns true and nil on success.
+func deleteComputeDomain(ctx context.Context, c client.Client, cd *nvv1beta1.ComputeDomain) (bool, error) {
+	var opts []client.DeleteOption
+	if cd.UID != "" {
+		opts = append(opts, client.Preconditions{UID: &cd.UID})
+	}
+	if err := c.Delete(ctx, cd, opts...); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// deleteActiveComputeDomains deletes each non-deleting ComputeDomain in cds.
+// If a ComputeDomain already has a deletion timestamp, deleteActiveComputeDomains skips it.
+// It logs each confirmed deletion at V(3) with reason.
+func deleteActiveComputeDomains(
+	ctx context.Context,
+	c client.Client,
+	cds []*nvv1beta1.ComputeDomain,
+	reason string,
+) error {
+	log := ctrl.LoggerFrom(ctx)
+	for _, cd := range cds {
 		if !cd.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if err := r.client.Delete(ctx, cd); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting unneeded unactivated ComputeDomain %q: %w", cd.Name, err)
+		deleted, err := deleteComputeDomain(ctx, c, cd)
+		if err != nil {
+			return fmt.Errorf("deleting %s ComputeDomain %q: %w", reason, cd.Name, err)
 		}
-	}
-	return nil
-}
-
-func (r *WorkloadReconciler) deleteDuplicateComputeDomains(ctx context.Context, extras []*nvv1beta1.ComputeDomain) error {
-	log := ctrl.LoggerFrom(ctx)
-	for _, extra := range extras {
-		if err := r.client.Delete(ctx, extra); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting duplicate unactivated ComputeDomain %q: %w", extra.Name, err)
+		if deleted {
+			log.V(3).Info("Deleted ComputeDomain", "computeDomain", cd.Name, "reason", reason)
 		}
-		log.V(2).Info("Deleted duplicate unactivated ComputeDomain", "computeDomain", extra.Name)
 	}
 	return nil
 }
@@ -134,11 +113,13 @@ func computeDomainName(workloadName, suffix string) string {
 	return prefix + "-" + suffix
 }
 
-func (r *WorkloadReconciler) computeDomainAge(cd *nvv1beta1.ComputeDomain) time.Duration {
+// computeDomainAge returns the elapsed time since cd creation at now.
+// If cd has no creation timestamp or now is earlier, computeDomainAge returns 0.
+func computeDomainAge(cd *nvv1beta1.ComputeDomain, now time.Time) time.Duration {
 	if cd.CreationTimestamp.IsZero() {
 		return 0
 	}
-	return max(r.clock.Since(cd.CreationTimestamp.Time), 0)
+	return max(now.Sub(cd.CreationTimestamp.Time), 0)
 }
 
 // partitionCurrentComputeDomains splits cds into non-deleting ComputeDomains sorted oldest-first

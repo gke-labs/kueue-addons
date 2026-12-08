@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -819,7 +820,7 @@ type reconcileWriteTracker struct {
 	cdPatchHasRV      bool
 }
 
-func (tr *reconcileWriteTracker) interceptorFuncs() interceptor.Funcs {
+func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Funcs {
 	tr.statusApply.OnApply = func(*kueueac.WorkloadApplyConfiguration) {
 		tr.writeOrder = append(tr.writeOrder, testWriteOpApplyStatus)
 	}
@@ -841,6 +842,23 @@ func (tr *reconcileWriteTracker) interceptorFuncs() interceptor.Funcs {
 			}
 		}
 		return c.Patch(ctx, obj, patch, opts...)
+	}
+	funcs.Delete = func(
+		ctx context.Context,
+		c client.WithWatch,
+		obj client.Object,
+		opts ...client.DeleteOption,
+	) error {
+		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && obj.GetUID() != "" {
+			var deleteOpts client.DeleteOptions
+			deleteOpts.ApplyOptions(opts)
+			uid := obj.GetUID()
+			want := &metav1.Preconditions{UID: &uid}
+			if diff := cmp.Diff(want, deleteOpts.Preconditions); diff != "" {
+				t.Errorf("unexpected ComputeDomain Delete() preconditions (-want,+got):\n%s", diff)
+			}
+		}
+		return c.Delete(ctx, obj, opts...)
 	}
 	return funcs
 }
@@ -865,7 +883,7 @@ func (tr *reconcileWriteTracker) buildClients(t *testing.T, tc workloadReconcile
 		WithStatusSubresource(&kueue.Workload{}, &nvv1beta1.ComputeDomain{}).
 		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainWorkloadUIDIndexKey, indexComputeDomainByWorkloadUID).
 		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainUIDIndexKey, indexComputeDomainByUID).
-		WithInterceptorFuncs(tr.interceptorFuncs())
+		WithInterceptorFuncs(tr.interceptorFuncs(t))
 	apiReaderBuilder := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithInterceptorFuncs(interceptor.Funcs{
@@ -1511,37 +1529,84 @@ func TestEventMappers(t *testing.T) {
 }
 
 func TestCacheOptions(t *testing.T) {
-	cacheOpts, err := CacheOptions()
-	if err != nil {
-		t.Fatalf("unexpected CacheOptions() error: %v", err)
+	testCases := map[string]struct {
+		resyncPeriod   time.Duration
+		wantSyncPeriod *time.Duration
+	}{
+		"zero resync period leaves ComputeDomain SyncPeriod nil": {
+			resyncPeriod:   0,
+			wantSyncPeriod: nil,
+		},
+		"positive resync period sets ComputeDomain SyncPeriod": {
+			resyncPeriod:   10 * time.Minute,
+			wantSyncPeriod: new(10 * time.Minute),
+		},
 	}
 
-	var cdSelector, rctSelector labels.Selector
-	for obj, cfg := range cacheOpts.ByObject {
-		switch obj.(type) {
-		case *nvv1beta1.ComputeDomain:
-			cdSelector = cfg.Label
-		case *resourcev1.ResourceClaimTemplate:
-			rctSelector = cfg.Label
-		}
-	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			cacheOpts, err := CacheOptions(tc.resyncPeriod)
+			if err != nil {
+				t.Fatalf("unexpected CacheOptions() error: %v", err)
+			}
 
-	if cdSelector == nil || !cdSelector.Matches(labels.Set{constants.WorkloadUIDLabel: "uid-1"}) {
-		t.Errorf("expected ComputeDomain cache selector to match managed label")
-	}
-	if cdSelector == nil || cdSelector.Matches(labels.Set{}) {
-		t.Errorf("expected ComputeDomain cache selector to reject unlabeled objects")
-	}
-	if rctSelector == nil || !rctSelector.Matches(labels.Set{
-		constants.DriverComputeDomainLabel:       "cd-uid-1",
-		constants.DriverComputeDomainTargetLabel: constants.DriverComputeDomainTargetWorkload,
-	}) {
-		t.Errorf("expected ResourceClaimTemplate cache selector to match workload templates")
-	}
-	if rctSelector == nil || rctSelector.Matches(labels.Set{
-		constants.DriverComputeDomainLabel:       "cd-uid-1",
-		constants.DriverComputeDomainTargetLabel: "Daemon",
-	}) {
-		t.Errorf("expected ResourceClaimTemplate cache selector to reject daemon templates")
+			var (
+				cdOpts  cache.ByObject
+				rctOpts cache.ByObject
+				podOpts cache.ByObject
+				hasCD   bool
+				hasRCT  bool
+				hasPod  bool
+			)
+			for obj, cfg := range cacheOpts.ByObject {
+				switch obj.(type) {
+				case *nvv1beta1.ComputeDomain:
+					cdOpts = cfg
+					hasCD = true
+				case *resourcev1.ResourceClaimTemplate:
+					rctOpts = cfg
+					hasRCT = true
+				case *corev1.Pod:
+					podOpts = cfg
+					hasPod = true
+				}
+			}
+			if !hasCD || !hasRCT || !hasPod {
+				t.Fatalf("ByObject hasCD = %v, hasRCT = %v, hasPod = %v, want all true", hasCD, hasRCT, hasPod)
+			}
+
+			if cdOpts.Label == nil || !cdOpts.Label.Matches(labels.Set{constants.WorkloadUIDLabel: "uid-1"}) {
+				t.Errorf("ComputeDomain selector did not match managed label")
+			}
+			if cdOpts.Label == nil || cdOpts.Label.Matches(labels.Set{}) {
+				t.Errorf("ComputeDomain selector matched unlabeled object")
+			}
+			if diff := cmp.Diff(tc.wantSyncPeriod, cdOpts.SyncPeriod); diff != "" {
+				t.Errorf("unexpected ComputeDomain SyncPeriod (-want,+got):\n%s", diff)
+			}
+
+			if rctOpts.Label == nil || !rctOpts.Label.Matches(labels.Set{
+				constants.DriverComputeDomainLabel:       "cd-uid-1",
+				constants.DriverComputeDomainTargetLabel: constants.DriverComputeDomainTargetWorkload,
+			}) {
+				t.Errorf("ResourceClaimTemplate selector did not match workload template")
+			}
+			if rctOpts.Label == nil || rctOpts.Label.Matches(labels.Set{
+				constants.DriverComputeDomainLabel:       "cd-uid-1",
+				constants.DriverComputeDomainTargetLabel: "Daemon",
+			}) {
+				t.Errorf("ResourceClaimTemplate selector matched daemon template")
+			}
+
+			if podOpts.Label == nil || !podOpts.Label.Matches(labels.Set{constants.PodComputeDomainLabel: "cd-1"}) {
+				t.Errorf("Pod selector did not match managed label")
+			}
+			if podOpts.Label == nil || podOpts.Label.Matches(labels.Set{}) {
+				t.Errorf("Pod selector matched unlabeled Pod")
+			}
+			if podOpts.Transform == nil {
+				t.Errorf("Pod cache Transform = nil, want non-nil")
+			}
+		})
 	}
 }

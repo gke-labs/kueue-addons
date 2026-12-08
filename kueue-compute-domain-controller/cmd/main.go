@@ -105,6 +105,7 @@ func main() {
 		"Loaded controller configuration",
 		"managedResources", sets.List(cfg.ManagedResources),
 		"teardownTimeout", cfg.TeardownTimeout,
+		"cleanupResyncPeriod", cfg.CleanupResyncPeriod,
 	)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -175,7 +176,7 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	cacheOpts, err := controller.CacheOptions()
+	cacheOpts, err := controller.CacheOptions(cfg.CleanupResyncPeriod)
 	if err != nil {
 		setupLog.Error(err, "Failed to build cache options")
 		os.Exit(1)
@@ -223,6 +224,14 @@ func main() {
 		cfg.ManagedResources,
 	).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "Workload")
+		os.Exit(1)
+	}
+	if err := controller.NewCleanupReconciler(
+		mgr.GetClient(),
+		mgr.GetEventRecorder(constants.ControllerName),
+		controller.WithTeardownTimeout(cfg.TeardownTimeout),
+	).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "Cleanup")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
