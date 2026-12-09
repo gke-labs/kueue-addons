@@ -24,15 +24,30 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
+
+// computeDomainCounters holds the values of the ComputeDomain lifecycle counters,
+// for the leader replica role, that a test case expects after the call under test.
+type computeDomainCounters struct {
+	CreatedSuccess float64
+	CreatedError   float64
+	DeletedSuccess float64
+	DeletedError   float64
+	OrphansCleaned float64
+}
 
 func TestListComputeDomainsByWorkloadUID(t *testing.T) {
 	const (
@@ -138,7 +153,13 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 	)
 	now := time.Date(2026, 1, 2, 3, 10, 0, 0, time.UTC)
 	errDeleteFailed := errors.New("delete failed")
+	errUIDConflict := apierrors.NewConflict(
+		nvv1beta1.Resource("computedomains"),
+		cdName1,
+		errors.New("UID precondition failed"),
+	)
 
+	wl := utiltesting.MakeWorkload("train", ns).Obj()
 	active1 := utiltesting.MakeComputeDomain(cdName1, ns).UID(uid1)
 	active2 := utiltesting.MakeComputeDomain(cdName2, ns).UID(uid2)
 	noUID := utiltesting.MakeComputeDomain("active-cd-no-uid", ns)
@@ -150,10 +171,13 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 	testCases := map[string]struct {
 		objects        []client.Object
 		targets        []*nvv1beta1.ComputeDomain
+		nilRecorder    bool
 		deleteErr      error
 		wantErr        error
 		wantRemaining  []string
 		wantDeletedUID []types.UID
+		wantEvents     []string
+		wantCounters   computeDomainCounters
 	}{
 		"deletes active ComputeDomains and skips deleting ones": {
 			objects: []client.Object{
@@ -168,6 +192,11 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 			},
 			wantRemaining:  []string{cdDel},
 			wantDeletedUID: []types.UID{uid1, uid2},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + cdName1,
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + cdName2,
+			},
+			wantCounters: computeDomainCounters{DeletedSuccess: 2},
 		},
 		"deletes ComputeDomain without UID precondition when UID is empty": {
 			objects: []client.Object{
@@ -176,6 +205,21 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 			targets: []*nvv1beta1.ComputeDomain{
 				noUID.Clone().Obj(),
 			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain active-cd-no-uid",
+			},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
+		},
+		"deletes ComputeDomain with nil recorder without panicking": {
+			objects: []client.Object{
+				active1.Clone().Obj(),
+			},
+			targets: []*nvv1beta1.ComputeDomain{
+				active1.Clone().Obj(),
+			},
+			nilRecorder:    true,
+			wantDeletedUID: []types.UID{uid1},
+			wantCounters:   computeDomainCounters{DeletedSuccess: 1},
 		},
 		"ignores NotFound and deletes remaining active ComputeDomains": {
 			objects: []client.Object{
@@ -186,16 +230,38 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 				active2.Clone().Obj(),
 			},
 			wantDeletedUID: []types.UID{uid1, uid2},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + cdName2,
+			},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"returns wrapped error when delete fails": {
+			objects: []client.Object{
+				active1.Clone().Obj(),
+				active2.Clone().Obj(),
+			},
+			targets: []*nvv1beta1.ComputeDomain{
+				active1.Clone().Obj(),
+				active2.Clone().Obj(),
+			},
+			deleteErr:      errDeleteFailed,
+			wantErr:        errDeleteFailed,
+			wantRemaining:  []string{cdName1, cdName2},
+			wantDeletedUID: []types.UID{uid1},
+			wantEvents: []string{
+				"Warning ComputeDomainDeleteFailed Failed to delete ComputeDomain " + cdName1 + ": delete failed",
+			},
+			wantCounters: computeDomainCounters{DeletedError: 1},
+		},
+		"returns UID precondition conflict without counting or emitting an Event": {
 			objects: []client.Object{
 				active1.Clone().Obj(),
 			},
 			targets: []*nvv1beta1.ComputeDomain{
 				active1.Clone().Obj(),
 			},
-			deleteErr:      errDeleteFailed,
-			wantErr:        errDeleteFailed,
+			deleteErr:      errUIDConflict,
+			wantErr:        errUIDConflict,
 			wantRemaining:  []string{cdName1},
 			wantDeletedUID: []types.UID{uid1},
 		},
@@ -232,9 +298,48 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 				}).
 				Build()
 
-			gotErr := deleteActiveComputeDomains(t.Context(), fakeClient, tc.targets, "unneeded")
+			var (
+				fakeRecorder *events.FakeRecorder
+				recorder     events.EventRecorder
+			)
+			if !tc.nilRecorder {
+				fakeRecorder = events.NewFakeRecorder(len(tc.targets))
+				recorder = fakeRecorder
+			}
+			metrics.ComputeDomainsCreatedTotal.Reset()
+			metrics.ComputeDomainsDeletedTotal.Reset()
+			metrics.OrphansCleanedTotal.Reset()
+
+			// A role that is not the default shows that the role tracker reaches the metrics.
+			roleTracker := roletracker.NewFakeRoleTracker(roletracker.RoleLeader)
+
+			gotErr := deleteActiveComputeDomains(t.Context(), fakeClient, recorder, wl, tc.targets, "unneeded", roleTracker)
 			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("unexpected deleteActiveComputeDomains() error (-want,+got):\n%s", diff)
+			}
+
+			var gotEvents []string
+			if fakeRecorder != nil {
+				close(fakeRecorder.Events)
+				for ev := range fakeRecorder.Events {
+					gotEvents = append(gotEvents, ev)
+				}
+			}
+			if diff := cmp.Diff(tc.wantEvents, gotEvents, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected recorded events (-want,+got):\n%s", diff)
+			}
+			created := metrics.ComputeDomainsCreatedTotal
+			deleted := metrics.ComputeDomainsDeletedTotal
+			orphans := metrics.OrphansCleanedTotal
+			gotCounters := computeDomainCounters{
+				CreatedSuccess: testutil.ToFloat64(created.WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleLeader)),
+				CreatedError:   testutil.ToFloat64(created.WithLabelValues(string(metrics.ResultError), roletracker.RoleLeader)),
+				DeletedSuccess: testutil.ToFloat64(deleted.WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleLeader)),
+				DeletedError:   testutil.ToFloat64(deleted.WithLabelValues(string(metrics.ResultError), roletracker.RoleLeader)),
+				OrphansCleaned: testutil.ToFloat64(orphans.WithLabelValues(string(metrics.OrphanTypeComputeDomain), roletracker.RoleLeader)),
+			}
+			if diff := cmp.Diff(tc.wantCounters, gotCounters); diff != "" {
+				t.Errorf("unexpected ComputeDomain lifecycle counters (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantDeletedUID, gotDeletedUIDs, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("unexpected deleted ComputeDomain UID preconditions (-want,+got):\n%s", diff)

@@ -31,12 +31,15 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/component-base/metrics/testutil"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueueac "sigs.k8s.io/kueue/client-go/applyconfiguration/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
 
@@ -111,6 +114,15 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
 
+		// The metrics are global to the test process, so compare with the values before the spec.
+		createdTotal := metrics.ComputeDomainsCreatedTotal.
+			WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleStandalone)
+		createdBefore, err := testutil.GetCounterMetricValue(createdTotal)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		waitTime := metrics.AdmissionCheckWaitTime.WithLabelValues(roletracker.RoleStandalone)
+		waitTimeCountBefore, err := testutil.GetHistogramMetricCount(waitTime)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
 		ginkgo.By("verifying no ComputeDomain is created before QuotaReserved=True")
 		gomega.Consistently(func(g gomega.Gomega) {
 			cdList := &nvv1beta1.ComputeDomainList{}
@@ -165,6 +177,22 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			})))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
+		ginkgo.By("verifying a ComputeDomainCreated Event is emitted on the Workload and the creation is counted once")
+		gomega.Eventually(func(g gomega.Gomega) {
+			evList := &eventsv1.EventList{}
+			g.Expect(k8sClient.List(ctx, evList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(evList.Items).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", corev1.EventTypeNormal),
+				gomega.HaveField("Reason", "ComputeDomainCreated"),
+				gomega.HaveField("Regarding.Name", wl.Name),
+				gomega.HaveField("Related.Name", createdCD.Name),
+			)))
+
+			created, err := testutil.GetCounterMetricValue(createdTotal)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(created).To(gomega.Equal(createdBefore + 1))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
 		ginkgo.By("simulating dra-driver-nvidia-gpu creating the matching ResourceClaimTemplate")
 		wlBeforeActivation := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wlBeforeActivation)).To(gomega.Succeed())
@@ -204,6 +232,13 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 					Message: "waiting on external check",
 				},
 			}, cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime")))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("verifying the AdmissionCheck wait time is observed once")
+		gomega.Eventually(func(g gomega.Gomega) {
+			waitTimeCount, err := testutil.GetHistogramMetricCount(waitTime)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(waitTimeCount).To(gomega.Equal(waitTimeCountBefore + 1))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 	})
 

@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/component-base/metrics/testutil"
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -48,8 +50,10 @@ import (
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueueac "sigs.k8s.io/kueue/client-go/applyconfiguration/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
 
@@ -81,6 +85,8 @@ type workloadReconcilerTestCase struct {
 	apiReaderOnlyTemplates []*resourcev1.ResourceClaimTemplate
 	managedResources       sets.Set[corev1.ResourceName]
 	suffixes               []string
+	cdCreateErr            error
+	cdDeleteErr            error
 	cdPatchErr             error
 	statusApplyErr         error
 	wantResult             ctrl.Result
@@ -93,6 +99,11 @@ type workloadReconcilerTestCase struct {
 	wantAPIReaderGetCount  *int
 	wantCDPatchHasRV       bool
 	wantAppliedCheckNames  []kueue.AdmissionCheckReference
+	wantCounters           computeDomainCounters
+	// wantWaitTimeCount and wantWaitTimeSum are the number and the sum, in seconds,
+	// of the samples that the case adds to the AdmissionCheck wait time histogram.
+	wantWaitTimeCount uint64
+	wantWaitTimeSum   float64
 }
 
 func TestWorkloadReconciler(t *testing.T) {
@@ -101,6 +112,8 @@ func TestWorkloadReconciler(t *testing.T) {
 	expired := now.Add(-45 * time.Second)
 	transitionTime := metav1.NewTime(earlier)
 
+	errCreateFailed := errors.New("computedomain create failed")
+	errDeleteFailed := errors.New("computedomain delete failed")
 	errPatchFailed := errors.New("computedomain patch failed")
 	errApplyConflict := apierrors.NewConflict(
 		schema.GroupResource{Group: kueue.SchemeGroupVersion.Group, Resource: "workloads"},
@@ -164,6 +177,16 @@ func TestWorkloadReconciler(t *testing.T) {
 		LastTransitionTime(earlier).
 		Message("other controller pending").
 		Obj()
+	readyCheck := utiltesting.MakeAdmissionCheckState(testACName).
+		State(kueue.CheckStateReady).
+		LastTransitionTime(now).
+		Message(`ComputeDomain "` + testComputeDomainName + `" is ready`).
+		PodSetUpdates(kueue.PodSetUpdate{
+			Name:        testWorkersPodSet,
+			Labels:      map[string]string{constants.PodComputeDomainLabel: testComputeDomainName},
+			Annotations: map[string]string{constants.PodContainersAnnotation: "trainer"},
+		}).
+		Obj()
 
 	baseWL := utiltesting.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 		UID(testWorkloadUID).
@@ -181,6 +204,12 @@ func TestWorkloadReconciler(t *testing.T) {
 	baseRCT := utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
 		ComputeDomainUID(cdUID1).
 		WorkloadTarget()
+
+	// The Workload wrapper always sets a transition time, so clear it on the built object.
+	wlWithoutQuotaReservedTime := baseWL.Clone().Obj()
+	for i := range wlWithoutQuotaReservedTime.Status.Conditions {
+		wlWithoutQuotaReservedTime.Status.Conditions[i].LastTransitionTime = metav1.Time{}
+	}
 
 	testCases := map[string]workloadReconcilerTestCase{
 		"workload not found is ignored": {
@@ -389,6 +418,29 @@ func TestWorkloadReconciler(t *testing.T) {
 					Message:            msgNoManagedResources,
 				},
 			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
+			},
+			wantStatusApplyCount: 1,
+			wantCounters:         computeDomainCounters{DeletedSuccess: 1},
+		},
+		"no matching podsets marks Ready without ComputeDomain and reports no wait time": {
+			workload: baseWL.Clone().
+				PodSets(
+					utiltesting.MakePodSet("cpu-only", 2).
+						Container("app", cpuOne, cpuOne).
+						Obj(),
+				).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStateReady,
+					LastTransitionTime: metav1.NewTime(now),
+					Message:            msgNoManagedResources,
+				},
+			},
 			wantStatusApplyCount: 1,
 		},
 		"stale activated ComputeDomain blocks new creation and keeps check Pending": {
@@ -459,8 +511,27 @@ func TestWorkloadReconciler(t *testing.T) {
 					OwnerWorkload(baseWL.Obj()).
 					Obj(),
 			},
+			wantEvents: []string{
+				"Normal ComputeDomainCreated Created ComputeDomain " + testComputeDomainName,
+			},
 			wantStatusApplyCount:  0,
 			wantAPIReaderGetCount: new(1),
+			wantCounters:          computeDomainCounters{CreatedSuccess: 1},
+		},
+		"ComputeDomain create error is returned with Warning event and error count": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			suffixes:        []string{testComputeDomainSuffix},
+			cdCreateErr:     errCreateFailed,
+			wantErr:         errCreateFailed,
+			wantChecks:      []kueue.AdmissionCheckState{pendingCheck},
+			wantEvents: []string{
+				`Warning ComputeDomainCreateFailed Failed to create ComputeDomain: creating ComputeDomain "` +
+					testComputeDomainName + `": computedomain create failed`,
+			},
+			wantStatusApplyCount:  0,
+			wantAPIReaderGetCount: new(1),
+			wantCounters:          computeDomainCounters{CreatedError: 1},
 		},
 		"retries candidate suffixes on uncached ResourceClaimTemplate and ComputeDomain collisions": {
 			workload:        baseWL.Clone().Obj(),
@@ -478,8 +549,12 @@ func TestWorkloadReconciler(t *testing.T) {
 				utiltesting.MakeComputeDomain("train-bbbb2", testWorkloadNamespace).WorkloadUID("other-wl-uid").Obj(),
 				utiltesting.MakeComputeDomain("train-cccc3", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
 			},
+			wantEvents: []string{
+				"Normal ComputeDomainCreated Created ComputeDomain train-cccc3",
+			},
 			wantStatusApplyCount:  0,
 			wantAPIReaderGetCount: new(3),
+			wantCounters:          computeDomainCounters{CreatedSuccess: 1},
 		},
 		"exhausting all candidate suffixes returns collision error": {
 			workload:        baseWL.Clone().Obj(),
@@ -487,11 +562,16 @@ func TestWorkloadReconciler(t *testing.T) {
 			apiReaderOnlyTemplates: []*resourcev1.ResourceClaimTemplate{
 				utiltesting.MakeResourceClaimTemplate(testWorkloadName+"-"+collidingSuffix, testWorkloadNamespace).Obj(),
 			},
-			suffixes:              []string{collidingSuffix, collidingSuffix, collidingSuffix, collidingSuffix, collidingSuffix},
-			wantErr:               errComputeDomainNameCollision,
-			wantChecks:            []kueue.AdmissionCheckState{pendingCheck},
+			suffixes:   []string{collidingSuffix, collidingSuffix, collidingSuffix, collidingSuffix, collidingSuffix},
+			wantErr:    errComputeDomainNameCollision,
+			wantChecks: []kueue.AdmissionCheckState{pendingCheck},
+			wantEvents: []string{
+				"Warning ComputeDomainCreateFailed Failed to create ComputeDomain: " +
+					"failed to allocate unique ComputeDomain name after 5 attempts",
+			},
 			wantStatusApplyCount:  0,
 			wantAPIReaderGetCount: new(maxCreateAttempts),
+			wantCounters:          computeDomainCounters{CreatedError: 1},
 		},
 		"existing unactivated ComputeDomain before claim template timeout skips status write and uncached APIReader get": {
 			workload:              baseWL.Clone().Obj(),
@@ -567,27 +647,72 @@ func TestWorkloadReconciler(t *testing.T) {
 				baseCD.Clone().Obj(),
 			},
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
-			wantChecks: []kueue.AdmissionCheckState{
-				{
-					Name:               testACName,
-					State:              kueue.CheckStateReady,
-					LastTransitionTime: metav1.NewTime(now),
-					Message:            `ComputeDomain "` + testComputeDomainName + `" is ready`,
-					PodSetUpdates: []kueue.PodSetUpdate{
-						{
-							Name:        testWorkersPodSet,
-							Labels:      map[string]string{constants.PodComputeDomainLabel: testComputeDomainName},
-							Annotations: map[string]string{constants.PodContainersAnnotation: "trainer"},
-						},
-					},
-				},
-			},
+			wantChecks:     []kueue.AdmissionCheckState{readyCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain train-newer",
 			},
 			wantStatusApplyCount:  1,
 			wantAPIReaderGetCount: new(0),
 			wantCDPatchHasRV:      true,
+			wantCounters:          computeDomainCounters{DeletedSuccess: 1},
+			wantWaitTimeCount:     1,
+			wantWaitTimeSum:       10,
+		},
+		"duplicate ComputeDomain delete error is returned with Warning event and error count": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-newer", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier.Add(2 * time.Second)).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				baseCD.Clone().Obj(),
+			},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			cdDeleteErr:    errDeleteFailed,
+			wantErr:        errDeleteFailed,
+			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-newer", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier.Add(2 * time.Second)).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				baseCD.Clone().Obj(),
+			},
+			wantEvents: []string{
+				"Warning ComputeDomainDeleteFailed Failed to delete ComputeDomain train-newer: computedomain delete failed",
+			},
+			wantStatusApplyCount: 0,
+			wantCounters:         computeDomainCounters{DeletedError: 1},
+		},
+		"duplicate ComputeDomain deleted concurrently counts nothing and emits no event": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-newer", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier.Add(2 * time.Second)).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				baseCD.Clone().Obj(),
+			},
+			cdDeleteErr: errCDNotFound,
+			wantResult:  ctrl.Result{RequeueAfter: 20 * time.Second},
+			wantChecks:  []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-newer", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier.Add(2 * time.Second)).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				baseCD.Clone().Obj(),
+			},
+			wantStatusApplyCount: 0,
 		},
 		"post-create ResourceClaimTemplate with different ComputeDomain UID deletes unactivated ComputeDomain and retries": {
 			workload:        baseWL.Clone().Obj(),
@@ -605,7 +730,12 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				utiltesting.MakeComputeDomain("train-fresh", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
 			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
+				"Normal ComputeDomainCreated Created ComputeDomain train-fresh",
+			},
 			wantStatusApplyCount: 0,
+			wantCounters:         computeDomainCounters{CreatedSuccess: 1, DeletedSuccess: 1},
 		},
 		"post-create unlabeled user ResourceClaimTemplate after grace window deletes unactivated ComputeDomain and replaces stale message": {
 			workload: baseWL.Clone().
@@ -634,7 +764,12 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				utiltesting.MakeComputeDomain("train-new99", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
 			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
+				"Normal ComputeDomainCreated Created ComputeDomain train-new99",
+			},
 			wantStatusApplyCount: 1,
+			wantCounters:         computeDomainCounters{CreatedSuccess: 1, DeletedSuccess: 1},
 		},
 		"deleting ResourceClaimTemplate with matching UID is not accepted": {
 			workload:        baseWL.Clone().Obj(),
@@ -718,6 +853,8 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantAPIReaderGetCount: new(0),
 			wantCDPatchHasRV:      true,
 			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
+			wantWaitTimeCount:     1,
+			wantWaitTimeSum:       10,
 		},
 		"ComputeDomain already activated for current Workload ResourceVersion resumes markCheckReady without re-patching": {
 			workload:        baseWL.Clone().Obj(),
@@ -726,21 +863,7 @@ func TestWorkloadReconciler(t *testing.T) {
 				baseCD.Clone().Activated("100").Obj(),
 			},
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
-			wantChecks: []kueue.AdmissionCheckState{
-				{
-					Name:               testACName,
-					State:              kueue.CheckStateReady,
-					LastTransitionTime: metav1.NewTime(now),
-					Message:            `ComputeDomain "` + testComputeDomainName + `" is ready`,
-					PodSetUpdates: []kueue.PodSetUpdate{
-						{
-							Name:        testWorkersPodSet,
-							Labels:      map[string]string{constants.PodComputeDomainLabel: testComputeDomainName},
-							Annotations: map[string]string{constants.PodContainersAnnotation: "trainer"},
-						},
-					},
-				},
-			},
+			wantChecks:     []kueue.AdmissionCheckState{readyCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("100").Obj(),
 			},
@@ -748,6 +871,49 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:  1,
 			wantAPIReaderGetCount: new(0),
 			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
+			wantWaitTimeCount:     1,
+			wantWaitTimeSum:       10,
+		},
+		"wait time starts at quota reservation when the check became Pending earlier": {
+			workload: baseWL.Clone().
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(expired).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			wantChecks:      []kueue.AdmissionCheckState{readyCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantStatusApplyCount: 1,
+			wantWaitTimeCount:    1,
+			wantWaitTimeSum:      10,
+		},
+		"wait time starts at the check transition when the check became Pending after quota reservation": {
+			workload: baseWL.Clone().
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(now.Add(-4 * time.Second)).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			wantChecks:      []kueue.AdmissionCheckState{readyCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantStatusApplyCount: 1,
+			wantWaitTimeCount:    1,
+			wantWaitTimeSum:      4,
+		},
+		"wait time is not reported when the QuotaReserved condition has no transition time": {
+			workload:        wlWithoutQuotaReservedTime,
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			wantChecks:      []kueue.AdmissionCheckState{readyCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantStatusApplyCount: 1,
 		},
 		"ComputeDomain activation patch error skips Workload status apply": {
 			workload:             baseWL.Clone().Obj(),
@@ -814,6 +980,8 @@ func TestWorkloadReconciler(t *testing.T) {
 
 type reconcileWriteTracker struct {
 	statusApply       utiltesting.StatusApplyRecorder[*kueueac.WorkloadApplyConfiguration]
+	cdCreateErr       error
+	cdDeleteErr       error
 	cdPatchErr        error
 	writeOrder        []string
 	apiReaderGetCount int
@@ -825,6 +993,17 @@ func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Func
 		tr.writeOrder = append(tr.writeOrder, testWriteOpApplyStatus)
 	}
 	funcs := tr.statusApply.InterceptorFuncs()
+	funcs.Create = func(
+		ctx context.Context,
+		c client.WithWatch,
+		obj client.Object,
+		opts ...client.CreateOption,
+	) error {
+		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && tr.cdCreateErr != nil {
+			return tr.cdCreateErr
+		}
+		return c.Create(ctx, obj, opts...)
+	}
 	funcs.Patch = func(
 		ctx context.Context,
 		c client.WithWatch,
@@ -857,6 +1036,9 @@ func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Func
 			if diff := cmp.Diff(want, deleteOpts.Preconditions); diff != "" {
 				t.Errorf("unexpected ComputeDomain Delete() preconditions (-want,+got):\n%s", diff)
 			}
+		}
+		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && tr.cdDeleteErr != nil {
+			return tr.cdDeleteErr
 		}
 		return c.Delete(ctx, obj, opts...)
 	}
@@ -979,7 +1161,9 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 	t.Helper()
 
 	tracker := &reconcileWriteTracker{
-		cdPatchErr: tc.cdPatchErr,
+		cdCreateErr: tc.cdCreateErr,
+		cdDeleteErr: tc.cdDeleteErr,
+		cdPatchErr:  tc.cdPatchErr,
 		statusApply: utiltesting.StatusApplyRecorder[*kueueac.WorkloadApplyConfiguration]{
 			ApplyErr: tc.statusApplyErr,
 		},
@@ -995,6 +1179,8 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 	suffixIdx := 0
 	opts := []WorkloadReconcilerOption{
 		withClock(testingclock.NewFakePassiveClock(now)),
+		// A role that is not the default shows that the role tracker reaches the metrics.
+		WithRoleTracker(roletracker.NewFakeRoleTracker(roletracker.RoleLeader)),
 	}
 	if len(tc.suffixes) > 0 {
 		opts = append(opts, withRandSuffix(func() string {
@@ -1019,6 +1205,11 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 	if reqKey.Name == "" {
 		reqKey = types.NamespacedName{Namespace: testWorkloadNamespace, Name: testWorkloadName}
 	}
+
+	metrics.ComputeDomainsCreatedTotal.Reset()
+	metrics.ComputeDomainsDeletedTotal.Reset()
+	metrics.OrphansCleanedTotal.Reset()
+	metrics.AdmissionCheckWaitTime.Reset()
 
 	gotResult, gotErr := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: reqKey})
 
@@ -1049,6 +1240,35 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 	}
 	if diff := cmp.Diff(tc.wantEvents, gotEvents, cmpopts.EquateEmpty()); diff != "" {
 		t.Errorf("unexpected recorded events (-want,+got):\n%s", diff)
+	}
+
+	created := metrics.ComputeDomainsCreatedTotal
+	deleted := metrics.ComputeDomainsDeletedTotal
+	orphans := metrics.OrphansCleanedTotal
+	gotCounters := computeDomainCounters{
+		CreatedSuccess: promtestutil.ToFloat64(created.WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleLeader)),
+		CreatedError:   promtestutil.ToFloat64(created.WithLabelValues(string(metrics.ResultError), roletracker.RoleLeader)),
+		DeletedSuccess: promtestutil.ToFloat64(deleted.WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleLeader)),
+		DeletedError:   promtestutil.ToFloat64(deleted.WithLabelValues(string(metrics.ResultError), roletracker.RoleLeader)),
+		OrphansCleaned: promtestutil.ToFloat64(orphans.WithLabelValues(string(metrics.OrphanTypeComputeDomain), roletracker.RoleLeader)),
+	}
+	if diff := cmp.Diff(tc.wantCounters, gotCounters); diff != "" {
+		t.Errorf("unexpected ComputeDomain lifecycle counters (-want,+got):\n%s", diff)
+	}
+	waitTime := metrics.AdmissionCheckWaitTime.WithLabelValues(roletracker.RoleLeader)
+	gotWaitTimeCount, err := testutil.GetHistogramMetricCount(waitTime)
+	if err != nil {
+		t.Fatalf("failed to read AdmissionCheck wait time sample count: %v", err)
+	}
+	if diff := cmp.Diff(tc.wantWaitTimeCount, gotWaitTimeCount); diff != "" {
+		t.Errorf("unexpected AdmissionCheck wait time sample count (-want,+got):\n%s", diff)
+	}
+	gotWaitTimeSum, err := testutil.GetHistogramMetricValue(waitTime)
+	if err != nil {
+		t.Fatalf("failed to read AdmissionCheck wait time sample sum: %v", err)
+	}
+	if diff := cmp.Diff(tc.wantWaitTimeSum, gotWaitTimeSum, cmpopts.EquateApprox(0, 1e-9)); diff != "" {
+		t.Errorf("unexpected AdmissionCheck wait time sample sum in seconds (-want,+got):\n%s", diff)
 	}
 
 	if tc.workload != nil {

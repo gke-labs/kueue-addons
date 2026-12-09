@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/component-base/metrics/testutil"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,9 +37,11 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
 
@@ -107,6 +110,12 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 	})
 
 	ginkgo.It("deletes an orphan managed ComputeDomain and ignores unmanaged ones", func(ctx ginkgo.SpecContext) {
+		// The metrics are global to the test process, so compare with the value before the spec.
+		orphansTotal := metrics.OrphansCleanedTotal.
+			WithLabelValues(string(metrics.OrphanTypeComputeDomain), roletracker.RoleStandalone)
+		orphansBefore, err := testutil.GetCounterMetricValue(orphansTotal)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
 		ginkgo.By("creating an unmanaged ComputeDomain and an orphan managed ComputeDomain")
 		unmanagedCD := utiltesting.MakeComputeDomain("cd-unmanaged", ns.Name).Obj()
 		gomega.Expect(k8sClient.Create(ctx, unmanagedCD)).To(gomega.Succeed())
@@ -116,10 +125,14 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, orphanCD)).To(gomega.Succeed())
 
-		ginkgo.By("verifying the orphan managed ComputeDomain is deleted")
+		ginkgo.By("verifying the orphan managed ComputeDomain is deleted and counted once as a cleaned orphan")
 		gomega.Eventually(func(g gomega.Gomega) {
 			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(orphanCD), &nvv1beta1.ComputeDomain{})
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+
+			orphans, err := testutil.GetCounterMetricValue(orphansTotal)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(orphans).To(gomega.Equal(orphansBefore + 1))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("verifying the unmanaged ComputeDomain remains untouched")
@@ -132,6 +145,12 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 	ginkgo.It("keeps an active ComputeDomain and deletes it after Workload eviction", func(ctx ginkgo.SpecContext) {
 		const cdName = "cd-active"
 		now := time.Now().UTC()
+
+		// The metrics are global to the test process, so compare with the value before the spec.
+		deletedTotal := metrics.ComputeDomainsDeletedTotal.
+			WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleStandalone)
+		deletedBefore, err := testutil.GetCounterMetricValue(deletedTotal)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		ginkgo.By("creating an active Workload with QuotaReserved and a Ready AdmissionCheck")
 		wl := utiltesting.MakeWorkload("wl-active", ns.Name).
@@ -187,6 +206,22 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), &nvv1beta1.ComputeDomain{})
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("verifying a ComputeDomainDeleted Event is emitted on the Workload and the deletion is counted once")
+		gomega.Eventually(func(g gomega.Gomega) {
+			eventList := &eventsv1.EventList{}
+			g.Expect(k8sClient.List(ctx, eventList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(eventList.Items).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", corev1.EventTypeNormal),
+				gomega.HaveField("Reason", "ComputeDomainDeleted"),
+				gomega.HaveField("Regarding.UID", wl.UID),
+				gomega.HaveField("Related.Name", cdName),
+			)))
+
+			deleted, err := testutil.GetCounterMetricValue(deletedTotal)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(deleted).To(gomega.Equal(deletedBefore + 1))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 	})
 

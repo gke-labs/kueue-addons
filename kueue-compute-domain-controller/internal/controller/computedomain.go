@@ -24,18 +24,27 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/api"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 )
 
 const (
 	maxComputeDomainNameLen = 63
 	computeDomainSuffixLen  = 5
+
+	eventReasonComputeDomainDeleted      = "ComputeDomainDeleted"
+	eventReasonComputeDomainDeleteFailed = "ComputeDomainDeleteFailed"
 )
 
 // listComputeDomainsByWorkloadUID returns all ComputeDomains in namespace that match uid.
@@ -57,11 +66,15 @@ func listComputeDomainsByWorkloadUID(
 	return cdList.Items, nil
 }
 
-// deleteComputeDomain deletes cd.
-// If cd.UID is not empty, deleteComputeDomain sets a UID precondition on the delete request.
-// If cd does not exist, deleteComputeDomain returns false and nil.
-// Otherwise, it returns true and nil on success.
-func deleteComputeDomain(ctx context.Context, c client.Client, cd *nvv1beta1.ComputeDomain) (bool, error) {
+// deleteComputeDomain deletes cd, with a UID precondition if cd.UID is not empty.
+// It returns true if the delete request was accepted, and false and nil if cd does not exist.
+// It counts the result in computedomains_deleted_total, except NotFound and a failed UID precondition.
+func deleteComputeDomain(
+	ctx context.Context,
+	c client.Client,
+	cd *nvv1beta1.ComputeDomain,
+	tracker *roletracker.RoleTracker,
+) (bool, error) {
 	var opts []client.DeleteOption
 	if cd.UID != "" {
 		opts = append(opts, client.Preconditions{UID: &cd.UID})
@@ -70,31 +83,80 @@ func deleteComputeDomain(ctx context.Context, c client.Client, cd *nvv1beta1.Com
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
+		if !apierrors.IsConflict(err) {
+			metrics.ReportComputeDomainDeleted(metrics.ResultError, tracker)
+		}
 		return false, err
 	}
+	metrics.ReportComputeDomainDeleted(metrics.ResultSuccess, tracker)
 	return true, nil
 }
 
-// deleteActiveComputeDomains deletes each non-deleting ComputeDomain in cds.
-// If a ComputeDomain already has a deletion timestamp, deleteActiveComputeDomains skips it.
+// recordComputeDomainDeleted emits a Normal Event on wl for the confirmed deletion of cd.
+// If recorder or wl is nil, recordComputeDomainDeleted does nothing.
+func recordComputeDomainDeleted(recorder events.EventRecorder, wl *kueue.Workload, cd *nvv1beta1.ComputeDomain) {
+	if recorder == nil || wl == nil {
+		return
+	}
+	recorder.Eventf(
+		wl,
+		cd,
+		corev1.EventTypeNormal,
+		eventReasonComputeDomainDeleted,
+		eventActionDeleteCD,
+		"Deleted ComputeDomain %s",
+		cd.Name,
+	)
+}
+
+// recordComputeDomainDeleteFailed emits a Warning Event on wl for the failed deletion of cd.
+// If recorder or wl is nil, recordComputeDomainDeleteFailed does nothing.
+// If err is a conflict (a failed UID precondition), it also does nothing.
+func recordComputeDomainDeleteFailed(
+	recorder events.EventRecorder,
+	wl *kueue.Workload,
+	cd *nvv1beta1.ComputeDomain,
+	err error,
+) {
+	if recorder == nil || wl == nil || apierrors.IsConflict(err) {
+		return
+	}
+	recorder.Eventf(
+		wl,
+		cd,
+		corev1.EventTypeWarning,
+		eventReasonComputeDomainDeleteFailed,
+		eventActionDeleteCD,
+		"%s",
+		api.TruncateEventMessage(fmt.Sprintf("Failed to delete ComputeDomain %s: %v", cd.Name, err)),
+	)
+}
+
+// deleteActiveComputeDomains deletes each ComputeDomain in cds that has no deletion timestamp.
 // It logs each confirmed deletion at V(3) with reason.
+// It emits an Event on wl for each confirmed and each failed deletion.
 func deleteActiveComputeDomains(
 	ctx context.Context,
 	c client.Client,
+	recorder events.EventRecorder,
+	wl *kueue.Workload,
 	cds []*nvv1beta1.ComputeDomain,
 	reason string,
+	tracker *roletracker.RoleTracker,
 ) error {
 	log := ctrl.LoggerFrom(ctx)
 	for _, cd := range cds {
 		if !cd.DeletionTimestamp.IsZero() {
 			continue
 		}
-		deleted, err := deleteComputeDomain(ctx, c, cd)
+		deleted, err := deleteComputeDomain(ctx, c, cd, tracker)
 		if err != nil {
+			recordComputeDomainDeleteFailed(recorder, wl, cd, err)
 			return fmt.Errorf("deleting %s ComputeDomain %q: %w", reason, cd.Name, err)
 		}
 		if deleted {
 			log.V(3).Info("Deleted ComputeDomain", "computeDomain", cd.Name, "reason", reason)
+			recordComputeDomainDeleted(recorder, wl, cd)
 		}
 	}
 	return nil

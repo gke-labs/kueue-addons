@@ -38,8 +38,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 )
 
 const (
@@ -57,12 +59,20 @@ func WithTeardownTimeout(d time.Duration) CleanupOption {
 	}
 }
 
+// CleanupReconcilerWithRoleTracker sets the role tracker that gives the replica_role label of the metrics.
+func CleanupReconcilerWithRoleTracker(tracker *roletracker.RoleTracker) CleanupOption {
+	return func(r *CleanupReconciler) {
+		r.roleTracker = tracker
+	}
+}
+
 // CleanupReconciler reconciles managed ComputeDomain objects for teardown and orphan cleanup.
 type CleanupReconciler struct {
 	client          client.Client
 	teardownTimeout time.Duration
 	clock           clock.PassiveClock
 	recorder        events.EventRecorder
+	roleTracker     *roletracker.RoleTracker
 }
 
 var _ reconcile.Reconciler = (*CleanupReconciler)(nil)
@@ -126,7 +136,10 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if r.teardownTimeout <= 0 {
-		_, err := r.deleteStaleComputeDomain(ctx, cd)
+		deleted, err := r.deleteStaleComputeDomain(ctx, wl, cd)
+		if deleted {
+			recordComputeDomainDeleted(r.recorder, wl, cd)
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -142,7 +155,10 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if len(pods.Items) == 0 {
-		_, err := r.deleteStaleComputeDomain(ctx, cd)
+		deleted, err := r.deleteStaleComputeDomain(ctx, wl, cd)
+		if deleted {
+			recordComputeDomainDeleted(r.recorder, wl, cd)
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -164,7 +180,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: remaining}, nil
 	}
 
-	deleted, err := r.deleteStaleComputeDomain(ctx, cd)
+	deleted, err := r.deleteStaleComputeDomain(ctx, wl, cd)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -287,15 +303,23 @@ func (r *CleanupReconciler) clearTeardownStart(ctx context.Context, cd *nvv1beta
 }
 
 // deleteStaleComputeDomain deletes a stale ComputeDomain with a UID precondition.
-// If cd does not exist, deleteStaleComputeDomain returns false and nil.
-// Otherwise, it logs the deletion and returns true and nil.
-func (r *CleanupReconciler) deleteStaleComputeDomain(ctx context.Context, cd *nvv1beta1.ComputeDomain) (bool, error) {
-	deleted, err := deleteComputeDomain(ctx, r.client, cd)
+// It returns true if the delete request was accepted, and false and nil if cd does not exist.
+// If wl is nil, it counts a cleaned orphan. It emits the Event for a failed deletion, the caller for a confirmed one.
+func (r *CleanupReconciler) deleteStaleComputeDomain(
+	ctx context.Context,
+	wl *kueue.Workload,
+	cd *nvv1beta1.ComputeDomain,
+) (bool, error) {
+	deleted, err := deleteComputeDomain(ctx, r.client, cd, r.roleTracker)
 	if err != nil {
+		recordComputeDomainDeleteFailed(r.recorder, wl, cd, err)
 		return false, fmt.Errorf("deleting stale ComputeDomain: %w", err)
 	}
 	if deleted {
 		ctrl.LoggerFrom(ctx).V(3).Info("Deleted stale ComputeDomain")
+		if wl == nil {
+			metrics.ReportOrphanCleaned(metrics.OrphanTypeComputeDomain, r.roleTracker)
+		}
 	}
 	return deleted, nil
 }

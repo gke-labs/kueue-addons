@@ -76,6 +76,8 @@ const existingClaimName = "existing-claim"
 
 var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string
+	// metricsToken is the service account token that the specs use to read the metrics endpoint.
+	var metricsToken string
 
 	// Before running the tests, set up the environment by creating the namespace,
 	// enforce the restricted security policy to the namespace, installing CRDs,
@@ -107,7 +109,7 @@ var _ = Describe("Manager", Ordered, func() {
 	// and deleting the namespace.
 	AfterAll(func() {
 		By("cleaning up the curl pod for metrics")
-		Expect(utils.KubectlDelete("pod", "curl-metrics", "-n", namespace)).To(
+		Expect(utils.KubectlDelete("pod", "curl-metrics", "-n", namespace, "--grace-period=1")).To(
 			Succeed(), "Failed to delete the curl pod",
 		)
 
@@ -231,9 +233,9 @@ var _ = Describe("Manager", Ordered, func() {
 			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
 
 			By("getting the service account token")
-			token, err := serviceAccountToken()
+			metricsToken, err = serviceAccountToken()
 			Expect(err).NotTo(HaveOccurred())
-			Expect(token).NotTo(BeEmpty())
+			Expect(metricsToken).NotTo(BeEmpty())
 
 			By("ensuring the controller pod is ready")
 			verifyControllerPodReady := func(g Gomega) {
@@ -267,10 +269,7 @@ var _ = Describe("Manager", Ordered, func() {
 						"containers": [{
 							"name": "curl",
 							"image": "curlimages/curl:latest",
-							"command": ["/bin/sh", "-c"],
-							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-							],
+							"command": ["sleep", "3600"],
 							"securityContext": {
 								"readOnlyRootFilesystem": true,
 								"allowPrivilegeEscalation": false,
@@ -286,27 +285,24 @@ var _ = Describe("Manager", Ordered, func() {
 						}],
 						"serviceAccountName": "%s"
 					}
-				}`, token, metricsServiceName, namespace, serviceAccountName))
+				}`, serviceAccountName))
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
 
-			By("waiting for the curl-metrics pod to complete.")
+			By("waiting for the curl-metrics pod to run")
 			verifyCurlUp := func(g Gomega) {
 				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
 					"-o", "jsonpath={.status.phase}",
 					"-n", namespace)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Succeeded"), "curl pod in wrong status")
+				g.Expect(output).To(Equal("Running"), "curl pod in wrong status")
 			}
 			Eventually(verifyCurlUp, 5*time.Minute).Should(Succeed())
 
-			By("getting the metrics by checking curl-metrics logs")
+			By("getting the metrics from the metrics endpoint")
 			verifyMetricsAvailable := func(g Gomega) {
-				metricsOutput, err := getMetricsOutput()
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-				g.Expect(metricsOutput).NotTo(BeEmpty())
-				g.Expect(metricsOutput).To(ContainSubstring("< HTTP/1.1 200 OK"))
+				g.Expect(scrapeMetrics(g, metricsToken)).To(ContainSubstring("computedomain_controller_active_computedomains"))
 			}
 			Eventually(verifyMetricsAvailable, 2*time.Minute).Should(Succeed())
 		})
@@ -668,6 +664,53 @@ var _ = Describe("Manager", Ordered, func() {
 					g.Expect(pod.Spec.Containers[1].Resources.Claims).To(BeEmpty())
 				}
 			}).Should(Succeed())
+
+			By("verifying that the metrics endpoint reports the ComputeDomain of the Job as active")
+			Eventually(func(g Gomega) {
+				g.Expect(scrapeMetrics(g, metricsToken)).To(MatchRegexp(
+					`(?m)^computedomain_controller_active_computedomains\{replica_role="leader"\} [1-9]\d*$`,
+				))
+			}).Should(Succeed())
+		})
+
+		// The manager runs with --leader-elect, so its one replica reports replica_role="leader".
+		It("should report the ComputeDomain metrics after a Job was admitted", func(ctx SpecContext) {
+			By("creating a managed ComputeDomain whose Workload does not exist")
+			ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-orphan-"}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+			})
+			orphanCD := utiltesting.MakeComputeDomain("orphan-e2e", ns.Name).
+				WorkloadUID("workload-that-does-not-exist").
+				Obj()
+			Expect(k8sClient.Create(ctx, orphanCD)).To(Succeed())
+
+			By("verifying that the controller deletes the orphan ComputeDomain")
+			utils.ExpectObjectToBeDeleted(ctx, k8sClient, orphanCD, false)
+
+			By("verifying the ComputeDomain metrics")
+			Eventually(func(g Gomega) {
+				metricsOutput := scrapeMetrics(g, metricsToken)
+				// The previous spec admitted a Job with one ComputeDomain.
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_computedomains_created_total\{replica_role="leader",result="success"\} [1-9]\d*$`,
+				))
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_admission_check_wait_time_seconds_count\{replica_role="leader"\} [1-9]\d*$`,
+				))
+				// The controller deleted the orphan ComputeDomain.
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_computedomains_deleted_total\{replica_role="leader",result="success"\} [1-9]\d*$`,
+				))
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_orphans_cleaned_total\{replica_role="leader",type="computedomain"\} [1-9]\d*$`,
+				))
+				// The namespace of the Job and the orphan are deleted, so no managed ComputeDomain is left.
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_active_computedomains\{replica_role="leader"\} 0$`,
+				))
+			}).Should(Succeed())
 		})
 
 		It("should keep duplicate managed AdmissionChecks Pending and emit a Warning for a Job", func(ctx SpecContext) {
@@ -838,11 +881,17 @@ func serviceAccountToken() (string, error) {
 	return out, err
 }
 
-// getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
-func getMetricsOutput() (string, error) {
-	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-	return utils.Run(cmd)
+// scrapeMetrics reads the metrics endpoint from the curl-metrics Pod with token and returns the response.
+// Callers poll it from Eventually, so curl has a time limit and fails on an HTTP error status.
+func scrapeMetrics(g Gomega, token string) string {
+	GinkgoHelper()
+	cmd := exec.Command("kubectl", "exec", "curl-metrics", "-n", namespace, "--",
+		"curl", "-sS", "--fail", "--connect-timeout", "5", "--max-time", "15", "-k",
+		"-H", "Authorization: Bearer "+token,
+		fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/metrics", metricsServiceName, namespace))
+	metricsOutput, err := utils.Run(cmd)
+	g.Expect(err).NotTo(HaveOccurred(), "Failed to scrape the metrics endpoint")
+	return metricsOutput
 }
 
 // tokenRequest is a simplified representation of the Kubernetes TokenRequest API response,

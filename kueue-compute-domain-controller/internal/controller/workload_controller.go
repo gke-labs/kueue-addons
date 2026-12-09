@@ -45,8 +45,11 @@ import (
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueueac "sigs.k8s.io/kueue/client-go/applyconfiguration/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/api"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 )
 
 const (
@@ -60,6 +63,10 @@ const (
 	eventActionValidateChecks           = "ValidateAdmissionChecks"
 	eventReasonClaimTemplateNotReady    = "ClaimTemplateNotReady"
 	eventActionWaitForClaimTemplate     = "WaitForClaimTemplate"
+
+	eventReasonComputeDomainCreated      = "ComputeDomainCreated"
+	eventReasonComputeDomainCreateFailed = "ComputeDomainCreateFailed"
+	eventActionCreateCD                  = "CreateComputeDomain"
 )
 
 var errComputeDomainNameCollision = errors.New("failed to allocate unique ComputeDomain name")
@@ -75,6 +82,13 @@ func WithClaimTemplateTimeout(d time.Duration) WorkloadReconcilerOption {
 		if d > 0 {
 			r.claimTemplateTimeout = d
 		}
+	}
+}
+
+// WithRoleTracker sets the role tracker that gives the replica_role label of the metrics.
+func WithRoleTracker(tracker *roletracker.RoleTracker) WorkloadReconcilerOption {
+	return func(r *WorkloadReconciler) {
+		r.roleTracker = tracker
 	}
 }
 
@@ -100,6 +114,7 @@ type WorkloadReconciler struct {
 	clock                clock.PassiveClock
 	randSuffix           func() string
 	claimTemplateTimeout time.Duration
+	roleTracker          *roletracker.RoleTracker
 }
 
 var _ reconcile.Reconciler = (*WorkloadReconciler)(nil)
@@ -182,10 +197,10 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	selectedPodSets := selectManagedPodSets(wl, r.managedResources)
 	if len(selectedPodSets) == 0 {
-		if err := deleteActiveComputeDomains(ctx, r.client, activeCDs, "unneeded"); err != nil {
+		if err := deleteActiveComputeDomains(ctx, r.client, r.recorder, wl, activeCDs, "unneeded", r.roleTracker); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.markCheckReady(ctx, wl, check, msgNoManagedResources, nil); err != nil {
+		if _, err := r.markCheckReady(ctx, wl, check, msgNoManagedResources, nil); err != nil {
 			return ctrl.Result{}, err
 		}
 		log.V(2).Info("Marked AdmissionCheck Ready without ComputeDomain because no PodSets request managed resources", "admissionCheck", check.Name)
@@ -195,7 +210,8 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if len(activeCDs) > 0 {
 		// activeCDs is sorted oldest-first by partitionCurrentComputeDomains;
 		// keep activeCDs[0] and delete any extra duplicates.
-		if err := deleteActiveComputeDomains(ctx, r.client, activeCDs[1:], "duplicate"); err != nil {
+		err := deleteActiveComputeDomains(ctx, r.client, r.recorder, wl, activeCDs[1:], "duplicate", r.roleTracker)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
 		return r.reconcileClaimTemplate(ctx, wl, check, activeCDs[0], selectedPodSets)
@@ -273,7 +289,7 @@ func (r *WorkloadReconciler) handleDuplicateChecks(
 			WithLastTransitionTime(transitionTime).
 			WithMessage(msgDuplicateAdmissionChecks))
 	}
-	if err := r.applyCheckStates(ctx, wl, applyChecks...); err != nil {
+	if _, err := r.applyCheckStates(ctx, wl, applyChecks...); err != nil {
 		return err
 	}
 	ctrl.LoggerFrom(ctx).V(2).Info(
@@ -295,9 +311,47 @@ func (r *WorkloadReconciler) handleDuplicateChecks(
 	return nil
 }
 
-// createComputeDomain creates a ComputeDomain for wl with a unique generated name.
-// When a candidate name collides, it retries up to maxCreateAttempts times.
+// createComputeDomain creates a ComputeDomain for wl.
+// It counts one success or one error in computedomains_created_total and emits an Event on wl.
+// A candidate name that collides is retried and is not counted.
 func (r *WorkloadReconciler) createComputeDomain(ctx context.Context, wl *kueue.Workload) (*nvv1beta1.ComputeDomain, error) {
+	cd, err := r.createComputeDomainWithUniqueName(ctx, wl)
+	if err != nil {
+		metrics.ReportComputeDomainCreated(metrics.ResultError, r.roleTracker)
+		if r.recorder != nil {
+			r.recorder.Eventf(
+				wl,
+				nil,
+				corev1.EventTypeWarning,
+				eventReasonComputeDomainCreateFailed,
+				eventActionCreateCD,
+				"%s",
+				api.TruncateEventMessage(fmt.Sprintf("Failed to create ComputeDomain: %v", err)),
+			)
+		}
+		return nil, err
+	}
+	metrics.ReportComputeDomainCreated(metrics.ResultSuccess, r.roleTracker)
+	if r.recorder != nil {
+		r.recorder.Eventf(
+			wl,
+			cd,
+			corev1.EventTypeNormal,
+			eventReasonComputeDomainCreated,
+			eventActionCreateCD,
+			"Created ComputeDomain %s",
+			cd.Name,
+		)
+	}
+	return cd, nil
+}
+
+// createComputeDomainWithUniqueName creates a ComputeDomain for wl with a unique generated name.
+// When a candidate name collides, it retries up to maxCreateAttempts times.
+func (r *WorkloadReconciler) createComputeDomainWithUniqueName(
+	ctx context.Context,
+	wl *kueue.Workload,
+) (*nvv1beta1.ComputeDomain, error) {
 	log := ctrl.LoggerFrom(ctx)
 	for range maxCreateAttempts {
 		name := computeDomainName(wl.Name, r.randSuffix())
@@ -381,8 +435,10 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 			"expectedUID", cd.UID,
 			"actualUID", rctUID,
 		)
-		if _, err := deleteComputeDomain(ctx, r.client, cd); err != nil {
-			return ctrl.Result{}, fmt.Errorf("deleting colliding unactivated ComputeDomain %q: %w", cd.Name, err)
+		colliding := []*nvv1beta1.ComputeDomain{cd}
+		err := deleteActiveComputeDomains(ctx, r.client, r.recorder, wl, colliding, "colliding unactivated", r.roleTracker)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
 		replacement, err := r.createComputeDomain(ctx, wl)
 		if err != nil {
@@ -462,6 +518,7 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 
 // activateAndMarkReady stamps the ComputeDomain with the Workload's current ResourceVersion
 // and marks the AdmissionCheck Ready with PodSetUpdates via SSA.
+// After the Ready update is confirmed, it reports the wait time of the AdmissionCheck.
 func (r *WorkloadReconciler) activateAndMarkReady(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -503,8 +560,12 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 	}
 
 	msg := fmt.Sprintf("ComputeDomain %q is ready", cd.Name)
-	if err := r.markCheckReady(ctx, wl, check, msg, podSetUpdates); err != nil {
+	marked, err := r.markCheckReady(ctx, wl, check, msg, podSetUpdates)
+	if err != nil {
 		return err
+	}
+	if !marked {
+		return nil
 	}
 	ctrl.LoggerFrom(ctx).V(2).Info(
 		"Activated ComputeDomain and marked AdmissionCheck Ready",
@@ -512,7 +573,23 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 		"computeDomain", cd.Name,
 		"podSetCount", len(selectedPodSets),
 	)
+	r.reportAdmissionCheckWaitTime(wl, check)
 	return nil
+}
+
+// reportAdmissionCheckWaitTime reports how long check waited before it became Ready.
+// The wait starts at the later of the QuotaReserved and check LastTransitionTime, so it excludes queue time.
+// If the QuotaReserved condition has no LastTransitionTime, it reports nothing.
+func (r *WorkloadReconciler) reportAdmissionCheckWaitTime(wl *kueue.Workload, check kueue.AdmissionCheckState) {
+	quotaReserved := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	if quotaReserved == nil || quotaReserved.LastTransitionTime.IsZero() {
+		return
+	}
+	start := quotaReserved.LastTransitionTime
+	if start.Before(&check.LastTransitionTime) {
+		start = check.LastTransitionTime
+	}
+	metrics.ReportAdmissionCheckWaitTime(r.clock.Since(start.Time), r.roleTracker)
 }
 
 func (r *WorkloadReconciler) updatePendingCheckMessage(
@@ -533,16 +610,20 @@ func (r *WorkloadReconciler) updatePendingCheckMessage(
 		WithState(kueue.CheckStatePending).
 		WithLastTransitionTime(transitionTime).
 		WithMessage(message)
-	return r.applyCheckStates(ctx, wl, checkApply)
+	_, err := r.applyCheckStates(ctx, wl, checkApply)
+	return err
 }
 
+// markCheckReady sets check to Ready on wl with message and podSetUpdates.
+// If wl does not exist, markCheckReady returns false and nil.
+// Otherwise, it returns true and nil on success.
 func (r *WorkloadReconciler) markCheckReady(
 	ctx context.Context,
 	wl *kueue.Workload,
 	check kueue.AdmissionCheckState,
 	message string,
 	podSetUpdates []*kueueac.PodSetUpdateApplyConfiguration,
-) error {
+) (bool, error) {
 	checkApply := kueueac.AdmissionCheckState().
 		WithName(check.Name).
 		WithState(kueue.CheckStateReady).
@@ -607,11 +688,14 @@ func admissionCheckStateApplyConfig(check kueue.AdmissionCheckState) *kueueac.Ad
 	return cfg
 }
 
+// applyCheckStates applies checks to the status of wl via SSA.
+// If wl does not exist, applyCheckStates returns false and nil.
+// Otherwise, it returns true and nil on success.
 func (r *WorkloadReconciler) applyCheckStates(
 	ctx context.Context,
 	wl *kueue.Workload,
 	checks ...*kueueac.AdmissionCheckStateApplyConfiguration,
-) error {
+) (bool, error) {
 	// Keep WithResourceVersion(wl.ResourceVersion): it is the optimistic-lock partner
 	// to ActivatedAnnotation=<wl.ResourceVersion>, guaranteeing Ready cannot commit
 	// once the Workload moves past the version recorded on the ComputeDomain.
@@ -627,11 +711,11 @@ func (r *WorkloadReconciler) applyCheckStates(
 		client.ForceOwnership,
 	); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("applying Workload admission check status: %w", err)
+		return false, fmt.Errorf("applying Workload admission check status: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // SetupWithManager registers watches for WorkloadReconciler.
