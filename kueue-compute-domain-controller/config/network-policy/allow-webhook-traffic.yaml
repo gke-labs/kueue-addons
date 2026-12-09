@@ -1,0 +1,22 @@
+# Allow ingress traffic to the webhook server on port 9443.
+# On most Kubernetes distributions kube-apiserver runs on the host network,
+# so its source cannot be expressed via podSelector or namespaceSelector.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: kueue-compute-domain
+    app.kubernetes.io/managed-by: kustomize
+  name: allow-webhook-traffic
+  namespace: system
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: controller-manager
+      app.kubernetes.io/name: kueue-compute-domain
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: 9443
+          protocol: TCP

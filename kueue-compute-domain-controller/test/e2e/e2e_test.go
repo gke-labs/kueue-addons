@@ -29,9 +29,12 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,6 +58,21 @@ const metricsServiceName = "kueue-compute-domain-controller-manager-metrics-serv
 
 // metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
 const metricsRoleBindingName = "kueue-compute-domain-metrics-binding"
+
+// webhookServiceName is the name of the webhook service created by config/default.
+const webhookServiceName = "kueue-compute-domain-webhook-service"
+
+// mutatingWebhookConfigName is the name of the MutatingWebhookConfiguration created by config/default.
+const mutatingWebhookConfigName = "kueue-compute-domain-mutating-webhook-configuration"
+
+// webhookTestImage is a lightweight image used for webhook Pod creation tests.
+const webhookTestImage = "registry.k8s.io/pause:3.10"
+
+// trainerContainerName is the container name used for GPU/webhook test Pods.
+const trainerContainerName = "trainer"
+
+// existingClaimName is a pre-existing Pod ResourceClaim name preserved across webhook mutation.
+const existingClaimName = "existing-claim"
 
 var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string
@@ -295,6 +313,132 @@ var _ = Describe("Manager", Ordered, func() {
 
 		// +kubebuilder:scaffold:e2e-webhooks-checks
 
+		It("should mutate and reject Pods via the mutating webhook", func(ctx SpecContext) {
+			By("waiting for the MutatingWebhookConfiguration CA bundle and webhook endpoints to be ready")
+			Eventually(func(g Gomega) {
+				cfg := &admissionv1.MutatingWebhookConfiguration{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: mutatingWebhookConfigName}, cfg)).To(Succeed())
+				g.Expect(cfg.Webhooks).NotTo(BeEmpty())
+				for _, wh := range cfg.Webhooks {
+					g.Expect(wh.ClientConfig.CABundle).NotTo(BeEmpty(), "CA bundle not yet injected for %s", wh.Name)
+				}
+
+				endpointSlices := &discoveryv1.EndpointSliceList{}
+				g.Expect(k8sClient.List(ctx, endpointSlices,
+					client.InNamespace(namespace),
+					client.MatchingLabels{discoveryv1.LabelServiceName: webhookServiceName},
+				)).To(Succeed())
+
+				readyEndpoints := 0
+				for i := range endpointSlices.Items {
+					for j := range endpointSlices.Items[i].Endpoints {
+						ep := &endpointSlices.Items[i].Endpoints[j]
+						if (ep.Conditions.Ready == nil || *ep.Conditions.Ready) && len(ep.Addresses) > 0 {
+							readyEndpoints++
+						}
+					}
+				}
+				g.Expect(readyEndpoints).To(BeNumerically(">", 0), "no ready webhook endpoints")
+			}, 3*time.Minute, time.Second).Should(Succeed())
+
+			ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-wh-"}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+			})
+
+			By("probing the Pod mutating webhook data path")
+			Eventually(func(g Gomega) {
+				probePod := utiltesting.MakePod("", ns.Name).
+					GenerateName("webhook-probe-").
+					Label(constants.PodComputeDomainLabel, "probe-template").
+					Annotation(constants.PodContainersAnnotation, trainerContainerName).
+					Container(trainerContainerName).
+					Image(webhookTestImage).
+					Obj()
+				g.Expect(k8sClient.Create(ctx, probePod, client.DryRunAll)).To(Succeed())
+				g.Expect(probePod.Spec.ResourceClaims).To(ContainElement(corev1.PodResourceClaim{
+					Name:                      constants.PodResourceClaimName,
+					ResourceClaimTemplateName: new("probe-template"),
+				}))
+			}, 2*time.Minute, time.Second).Should(Succeed())
+
+			By("creating a labeled Pod and verifying ResourceClaimTemplate and container claim injection")
+			labeledPod := utiltesting.MakePod("", ns.Name).
+				GenerateName("mutated-pod-").
+				Label(constants.PodComputeDomainLabel, "cd-e2e-template").
+				Annotation(constants.PodContainersAnnotation, "gpu-init,trainer").
+				PodResourceClaims(corev1.PodResourceClaim{
+					Name:              existingClaimName,
+					ResourceClaimName: new("preexisting-rc"),
+				}).
+				InitContainer("gpu-init").
+				Container(trainerContainerName, corev1.ResourceClaim{Name: existingClaimName}).
+				Container("sidecar").
+				Image(webhookTestImage).
+				Obj()
+			Expect(k8sClient.Create(ctx, labeledPod)).To(Succeed())
+
+			gotPod := &corev1.Pod{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(labeledPod), gotPod)).To(Succeed())
+			Expect(gotPod.Spec.ResourceClaims).To(BeComparableTo([]corev1.PodResourceClaim{
+				{
+					Name:              existingClaimName,
+					ResourceClaimName: new("preexisting-rc"),
+				},
+				{
+					Name:                      constants.PodResourceClaimName,
+					ResourceClaimTemplateName: new("cd-e2e-template"),
+				},
+			}))
+			Expect(gotPod.Spec.InitContainers[0].Resources.Claims).To(BeComparableTo([]corev1.ResourceClaim{
+				{Name: constants.PodResourceClaimName},
+			}))
+			Expect(gotPod.Spec.Containers[0].Resources.Claims).To(BeComparableTo([]corev1.ResourceClaim{
+				{Name: existingClaimName},
+				{Name: constants.PodResourceClaimName},
+			}))
+			Expect(gotPod.Spec.Containers[1].Resources.Claims).To(BeEmpty())
+
+			By("verifying an unlabeled Pod bypasses the webhook")
+			unlabeledPod := utiltesting.MakePod("", ns.Name).
+				GenerateName("unlabeled-pod-").
+				Container("app").
+				Image(webhookTestImage).
+				Obj()
+			Expect(k8sClient.Create(ctx, unlabeledPod)).To(Succeed())
+			gotUnlabeled := &corev1.Pod{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unlabeledPod), gotUnlabeled)).To(Succeed())
+			Expect(gotUnlabeled.Spec.ResourceClaims).To(BeEmpty())
+
+			By("verifying a labeled Pod without the containers annotation is rejected")
+			invalidPod := utiltesting.MakePod("", ns.Name).
+				GenerateName("invalid-pod-").
+				Label(constants.PodComputeDomainLabel, "cd-e2e-template").
+				Container(trainerContainerName).
+				Image(webhookTestImage).
+				Obj()
+			err := k8sClient.Create(ctx, invalidPod)
+			Expect(err).To(HaveOccurred())
+			Expect(apierrors.IsInvalid(err)).To(
+				BeTrue(),
+				"expected Invalid admission error, got: %v",
+				err,
+			)
+			Expect(err.Error()).To(ContainSubstring("required when label"))
+
+			By("verifying Pods in the excluded controller namespace bypass the webhook")
+			excludedPod := utiltesting.MakePod("", namespace).
+				GenerateName("excluded-ns-pod-").
+				Label(constants.PodComputeDomainLabel, "cd-e2e-ignored").
+				Container("app").
+				Image(webhookTestImage).
+				RestrictedSecurityContext().
+				Obj()
+			Expect(k8sClient.Create(ctx, excludedPod, client.DryRunAll)).To(Succeed())
+			Expect(excludedPod.Spec.ResourceClaims).To(BeEmpty())
+		})
+
 		It("should reconcile the Active condition on AdmissionChecks", func(ctx SpecContext) {
 			By("creating a managed AdmissionCheck without parameters")
 			ac := utiltesting.MakeAdmissionCheck("compute-domain-e2e").
@@ -494,6 +638,35 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(gotJob.Spec.Template.Annotations).To(
 					HaveKeyWithValue(constants.PodContainersAnnotation, "gpu-init,trainer"),
 				)
+			}).Should(Succeed())
+
+			By("verifying Pods created for the admitted Job receive ResourceClaimTemplate injection")
+			Eventually(func(g Gomega) {
+				podList := &corev1.PodList{}
+				g.Expect(k8sClient.List(
+					ctx, podList,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{"job-name": jobName},
+				)).To(Succeed())
+				g.Expect(podList.Items).To(HaveLen(2))
+				for i := range podList.Items {
+					pod := &podList.Items[i]
+					g.Expect(pod.Spec.ResourceClaims).To(ContainElement(corev1.PodResourceClaim{
+						Name:                      constants.PodResourceClaimName,
+						ResourceClaimTemplateName: new(createdCD.Name),
+					}))
+					g.Expect(pod.Spec.InitContainers).To(HaveLen(1))
+					g.Expect(pod.Spec.InitContainers[0].Resources.Claims).To(ContainElement(
+						corev1.ResourceClaim{Name: constants.PodResourceClaimName},
+					))
+					g.Expect(pod.Spec.Containers).To(HaveLen(2))
+					g.Expect(pod.Spec.Containers[0].Name).To(Equal(trainerContainerName))
+					g.Expect(pod.Spec.Containers[0].Resources.Claims).To(ContainElement(
+						corev1.ResourceClaim{Name: constants.PodResourceClaimName},
+					))
+					g.Expect(pod.Spec.Containers[1].Name).To(Equal("sidecar"))
+					g.Expect(pod.Spec.Containers[1].Resources.Claims).To(BeEmpty())
+				}
 			}).Should(Succeed())
 		})
 

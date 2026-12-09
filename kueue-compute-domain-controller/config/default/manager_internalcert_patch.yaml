@@ -1,0 +1,50 @@
+# This patch enables the built-in internal certificate rotator for the webhook server
+# and tells the manager which namespace and which objects the rotator must use.
+#
+# POD_NAMESPACE comes from the downward API. The three *_PLACEHOLDER values are
+# overwritten by the [INTERNALCERT] replacements in kustomization.yaml with the
+# rendered (prefixed) object names. A placeholder that is not overwritten is not a
+# valid object name, so the manager fails flag validation at startup.
+#
+# Kubernetes expands $(VAR) in container args from the container environment.
+# Kustomize leaves these strings as they are, because no kustomization here defines vars.
+#
+# Each env op appends one entry to the env list of config/manager/manager.yaml, so entries
+# that manager.yaml or another patch defines stay in place.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: POD_NAMESPACE
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.namespace
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: WEBHOOK_SERVICE_NAME
+    value: WEBHOOK_SERVICE_NAME_PLACEHOLDER
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: WEBHOOK_SECRET_NAME
+    value: WEBHOOK_SECRET_NAME_PLACEHOLDER
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: MUTATING_WEBHOOK_CONFIGURATION_NAME
+    value: MUTATING_WEBHOOK_CONFIGURATION_NAME_PLACEHOLDER
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --enable-internal-cert-management=true
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --internal-cert-namespace=$(POD_NAMESPACE)
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --internal-cert-webhook-service-name=$(WEBHOOK_SERVICE_NAME)
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --internal-cert-webhook-secret-name=$(WEBHOOK_SECRET_NAME)
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --internal-cert-mutating-webhook-name=$(MUTATING_WEBHOOK_CONFIGURATION_NAME)

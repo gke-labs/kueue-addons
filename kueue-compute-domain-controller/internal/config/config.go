@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -40,13 +41,49 @@ const (
 	defaultCleanupResyncPeriod = 10 * time.Minute
 	minCleanupResyncPeriod     = time.Minute
 	maxCleanupResyncPeriod     = 24 * time.Hour
+
+	defaultWebhookPort = 9443
+	minWebhookPort     = 1
+	maxWebhookPort     = 65535
+
+	defaultInternalCertNamespace       = "kueue-addons-system"
+	defaultInternalCertWebhookService  = "kueue-compute-domain-webhook-service"
+	defaultInternalCertWebhookSecret   = "kueue-compute-domain-webhook-server-cert"
+	defaultInternalCertMutatingWebhook = "kueue-compute-domain-mutating-webhook-configuration"
 )
 
 var (
-	errInvalidManagedResources    = errors.New("invalid --managed-resources")
-	errInvalidTeardownTimeout     = errors.New("invalid --teardown-timeout")
-	errInvalidCleanupResyncPeriod = errors.New("invalid --cleanup-resync-period")
+	errInvalidManagedResources        = errors.New("invalid --managed-resources")
+	errInvalidTeardownTimeout         = errors.New("invalid --teardown-timeout")
+	errInvalidCleanupResyncPeriod     = errors.New("invalid --cleanup-resync-period")
+	errInvalidWebhookPort             = errors.New("invalid --webhook-port")
+	errInvalidInternalCertNamespace   = errors.New("invalid --internal-cert-namespace")
+	errInvalidInternalCertServiceName = errors.New("invalid --internal-cert-webhook-service-name")
+	errInvalidInternalCertSecretName  = errors.New("invalid --internal-cert-webhook-secret-name")
+	errInvalidInternalCertWebhookName = errors.New("invalid --internal-cert-mutating-webhook-name")
 )
+
+// InternalCertManagement holds settings for the built-in certificate rotator
+// that manages webhook TLS certificates and CA bundle injection.
+type InternalCertManagement struct {
+	// Enable controls whether the built-in certificate rotator manages webhook TLS certificates.
+	// When false, certificates must be provided externally (for example via cert-manager
+	// and --webhook-cert-path).
+	Enable bool
+
+	// Namespace is the namespace containing the webhook Service and TLS Secret.
+	Namespace string
+
+	// WebhookServiceName is the name of the Service used in the webhook certificate DNSName.
+	WebhookServiceName string
+
+	// WebhookSecretName is the name of the Secret storing the CA and webhook serving certificate.
+	WebhookSecretName string
+
+	// MutatingWebhookConfigurationName is the name of the MutatingWebhookConfiguration
+	// whose CA bundle is managed by the certificate rotator.
+	MutatingWebhookConfigurationName string
+}
 
 // Config holds the runtime configuration for the ComputeDomain controller.
 type Config struct {
@@ -63,6 +100,12 @@ type Config struct {
 
 	// CleanupResyncPeriod is the periodic resync interval for managed ComputeDomain objects.
 	CleanupResyncPeriod time.Duration
+
+	// WebhookPort is the port that the webhook server listens on.
+	WebhookPort int
+
+	// InternalCertManagement holds configuration for built-in webhook TLS certificate rotation.
+	InternalCertManagement InternalCertManagement
 }
 
 // New returns a Config initialized with default values.
@@ -71,6 +114,14 @@ func New() *Config {
 		managedResourcesRaw: defaultManagedResources,
 		TeardownTimeout:     defaultTeardownTimeout,
 		CleanupResyncPeriod: defaultCleanupResyncPeriod,
+		WebhookPort:         defaultWebhookPort,
+		InternalCertManagement: InternalCertManagement{
+			Enable:                           false,
+			Namespace:                        defaultInternalCertNamespace,
+			WebhookServiceName:               defaultInternalCertWebhookService,
+			WebhookSecretName:                defaultInternalCertWebhookSecret,
+			MutatingWebhookConfigurationName: defaultInternalCertMutatingWebhook,
+		},
 	}
 }
 
@@ -95,6 +146,43 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"cleanup-resync-period",
 		c.CleanupResyncPeriod,
 		"Periodic resync interval for managed ComputeDomain objects (1m to 24h).",
+	)
+	fs.IntVar(
+		&c.WebhookPort,
+		"webhook-port",
+		c.WebhookPort,
+		"Port that the webhook server listens on (1 to 65535).",
+	)
+	fs.BoolVar(
+		&c.InternalCertManagement.Enable,
+		"enable-internal-cert-management",
+		c.InternalCertManagement.Enable,
+		"Enable the built-in certificate rotator to generate webhook TLS certificates "+
+			"and inject the CA bundle into the MutatingWebhookConfiguration.",
+	)
+	fs.StringVar(
+		&c.InternalCertManagement.Namespace,
+		"internal-cert-namespace",
+		c.InternalCertManagement.Namespace,
+		"Namespace containing the webhook Service and TLS Secret when internal cert management is enabled.",
+	)
+	fs.StringVar(
+		&c.InternalCertManagement.WebhookServiceName,
+		"internal-cert-webhook-service-name",
+		c.InternalCertManagement.WebhookServiceName,
+		"Name of the webhook Service used in the certificate DNS name when internal cert management is enabled.",
+	)
+	fs.StringVar(
+		&c.InternalCertManagement.WebhookSecretName,
+		"internal-cert-webhook-secret-name",
+		c.InternalCertManagement.WebhookSecretName,
+		"Name of the Secret storing webhook TLS certificates when internal cert management is enabled.",
+	)
+	fs.StringVar(
+		&c.InternalCertManagement.MutatingWebhookConfigurationName,
+		"internal-cert-mutating-webhook-name",
+		c.InternalCertManagement.MutatingWebhookConfigurationName,
+		"Name of the MutatingWebhookConfiguration whose CA bundle is managed when internal cert management is enabled.",
 	)
 }
 
@@ -128,12 +216,65 @@ func (c *Config) Validate() error {
 		))
 	}
 
+	if c.WebhookPort < minWebhookPort || c.WebhookPort > maxWebhookPort {
+		allErrs = append(allErrs, fmt.Errorf(
+			"%w: must be between %d and %d, got %d",
+			errInvalidWebhookPort,
+			minWebhookPort,
+			maxWebhookPort,
+			c.WebhookPort,
+		))
+	}
+
+	if c.InternalCertManagement.Enable {
+		allErrs = append(allErrs, validateInternalCertManagement(c.InternalCertManagement)...)
+	}
+
 	if len(allErrs) > 0 {
 		return errors.Join(allErrs...)
 	}
 
 	c.ManagedResources = resources
 	return nil
+}
+
+func validateInternalCertManagement(icm InternalCertManagement) []error {
+	var errs []error
+
+	if msgs := content.IsDNS1123Label(icm.Namespace); len(msgs) > 0 {
+		errs = append(errs, fmt.Errorf(
+			"%w: %q is not a valid namespace name: %s",
+			errInvalidInternalCertNamespace,
+			icm.Namespace,
+			strings.Join(msgs, "; "),
+		))
+	}
+	if msgs := validation.IsDNS1035Label(icm.WebhookServiceName); len(msgs) > 0 {
+		errs = append(errs, fmt.Errorf(
+			"%w: %q is not a valid Service name: %s",
+			errInvalidInternalCertServiceName,
+			icm.WebhookServiceName,
+			strings.Join(msgs, "; "),
+		))
+	}
+	if msgs := content.IsDNS1123Subdomain(icm.WebhookSecretName); len(msgs) > 0 {
+		errs = append(errs, fmt.Errorf(
+			"%w: %q is not a valid Secret name: %s",
+			errInvalidInternalCertSecretName,
+			icm.WebhookSecretName,
+			strings.Join(msgs, "; "),
+		))
+	}
+	if msgs := content.IsDNS1123Subdomain(icm.MutatingWebhookConfigurationName); len(msgs) > 0 {
+		errs = append(errs, fmt.Errorf(
+			"%w: %q is not a valid MutatingWebhookConfiguration name: %s",
+			errInvalidInternalCertWebhookName,
+			icm.MutatingWebhookConfigurationName,
+			strings.Join(msgs, "; "),
+		))
+	}
+
+	return errs
 }
 
 func parseManagedResources(raw string) (sets.Set[corev1.ResourceName], error) {

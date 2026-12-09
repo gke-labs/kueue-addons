@@ -498,7 +498,7 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 				constants.PodComputeDomainLabel: cd.Name,
 			}).
 			WithAnnotations(map[string]string{
-				constants.PodContainersAnnotation: strings.Join(ps.containers, ","),
+				constants.PodContainersAnnotation: constants.FormatContainersAnnotation(ps.containers),
 			}))
 	}
 

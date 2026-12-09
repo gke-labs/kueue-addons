@@ -30,17 +30,146 @@ import (
 )
 
 func TestConfigFlagsAndValidate(t *testing.T) {
+	const (
+		enableInternalCertFlag      = "--enable-internal-cert-management=true"
+		emptyInternalCertSecretFlag = "--internal-cert-webhook-secret-name="
+	)
+
+	defaultInternalCert := InternalCertManagement{
+		Enable:                           false,
+		Namespace:                        "kueue-addons-system",
+		WebhookServiceName:               "kueue-compute-domain-webhook-service",
+		WebhookSecretName:                "kueue-compute-domain-webhook-server-cert",
+		MutatingWebhookConfigurationName: "kueue-compute-domain-mutating-webhook-configuration",
+	}
+
 	testCases := map[string]struct {
 		args                    []string
 		wantManaged             sets.Set[corev1.ResourceName]
 		wantTeardownTimeout     time.Duration
 		wantCleanupResyncPeriod time.Duration
+		wantWebhookPort         int
+		wantInternalCert        *InternalCertManagement
 		wantErrs                []error
 	}{
 		"defaults": {
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
+		},
+		"internal cert management enabled with defaults": {
+			args:                    []string{enableInternalCertFlag},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
+			wantInternalCert: &InternalCertManagement{
+				Enable:                           true,
+				Namespace:                        "kueue-addons-system",
+				WebhookServiceName:               "kueue-compute-domain-webhook-service",
+				WebhookSecretName:                "kueue-compute-domain-webhook-server-cert",
+				MutatingWebhookConfigurationName: "kueue-compute-domain-mutating-webhook-configuration",
+			},
+		},
+		"internal cert management enabled with custom values": {
+			args: []string{
+				enableInternalCertFlag,
+				"--internal-cert-namespace=custom-ns",
+				"--internal-cert-webhook-service-name=custom-webhook-svc",
+				"--internal-cert-webhook-secret-name=custom.webhook.secret",
+				"--internal-cert-mutating-webhook-name=custom.mutating-webhook",
+			},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
+			wantInternalCert: &InternalCertManagement{
+				Enable:                           true,
+				Namespace:                        "custom-ns",
+				WebhookServiceName:               "custom-webhook-svc",
+				WebhookSecretName:                "custom.webhook.secret",
+				MutatingWebhookConfigurationName: "custom.mutating-webhook",
+			},
+		},
+		"internal cert management disabled skips internal cert field validation": {
+			args: []string{
+				"--enable-internal-cert-management=false",
+				"--internal-cert-namespace=",
+				"--internal-cert-webhook-service-name=",
+				emptyInternalCertSecretFlag,
+				"--internal-cert-mutating-webhook-name=",
+			},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
+			wantInternalCert: &InternalCertManagement{
+				Enable: false,
+			},
+		},
+		"internal cert management invalid namespace": {
+			args: []string{
+				enableInternalCertFlag,
+				"--internal-cert-namespace=Invalid_NS",
+			},
+			wantErrs: []error{errInvalidInternalCertNamespace},
+		},
+		"internal cert management namespace with a dot is not a DNS-1123 label": {
+			args: []string{
+				enableInternalCertFlag,
+				"--internal-cert-namespace=a.b",
+			},
+			wantErrs: []error{errInvalidInternalCertNamespace},
+		},
+		"internal cert management invalid service name starting with digit": {
+			args: []string{
+				enableInternalCertFlag,
+				"--internal-cert-webhook-service-name=123-svc",
+			},
+			wantErrs: []error{errInvalidInternalCertServiceName},
+		},
+		"internal cert management rejects the kustomize placeholders that were not replaced": {
+			args: []string{
+				enableInternalCertFlag,
+				"--internal-cert-webhook-service-name=WEBHOOK_SERVICE_NAME_PLACEHOLDER",
+				"--internal-cert-webhook-secret-name=WEBHOOK_SECRET_NAME_PLACEHOLDER",
+				"--internal-cert-mutating-webhook-name=MUTATING_WEBHOOK_CONFIGURATION_NAME_PLACEHOLDER",
+			},
+			wantErrs: []error{
+				errInvalidInternalCertServiceName,
+				errInvalidInternalCertSecretName,
+				errInvalidInternalCertWebhookName,
+			},
+		},
+		"internal cert management empty secret name": {
+			args: []string{
+				enableInternalCertFlag,
+				emptyInternalCertSecretFlag,
+			},
+			wantErrs: []error{errInvalidInternalCertSecretName},
+		},
+		"internal cert management invalid mutating webhook name": {
+			args: []string{
+				enableInternalCertFlag,
+				"--internal-cert-mutating-webhook-name=Invalid/Webhook",
+			},
+			wantErrs: []error{errInvalidInternalCertWebhookName},
+		},
+		"internal cert management all fields invalid": {
+			args: []string{
+				enableInternalCertFlag,
+				"--internal-cert-namespace=",
+				"--internal-cert-webhook-service-name=",
+				emptyInternalCertSecretFlag,
+				"--internal-cert-mutating-webhook-name=",
+			},
+			wantErrs: []error{
+				errInvalidInternalCertNamespace,
+				errInvalidInternalCertServiceName,
+				errInvalidInternalCertSecretName,
+				errInvalidInternalCertWebhookName,
+			},
 		},
 		"multiple unique resources with surrounding whitespace": {
 			args: []string{
@@ -53,6 +182,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"maximum 8 unique resources": {
 			args: []string{
@@ -64,30 +194,56 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"teardown timeout zero disables active pod wait": {
 			args:                    []string{"--teardown-timeout=0s"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     0,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"teardown timeout at upper bound 1h": {
 			args:                    []string{"--teardown-timeout=1h"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     time.Hour,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"cleanup resync period at lower bound 1m": {
 			args:                    []string{"--cleanup-resync-period=1m"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"cleanup resync period at upper bound 24h": {
 			args:                    []string{"--cleanup-resync-period=24h"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 24 * time.Hour,
+			wantWebhookPort:         9443,
+		},
+		"custom webhook port": {
+			args:                    []string{"--webhook-port=8443"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         8443,
+		},
+		"webhook port at lower bound 1": {
+			args:                    []string{"--webhook-port=1"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         1,
+		},
+		"webhook port at upper bound 65535": {
+			args:                    []string{"--webhook-port=65535"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         65535,
 		},
 		"empty managed resources": {
 			args:     []string{"--managed-resources="},
@@ -185,6 +341,18 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			args:     []string{"--cleanup-resync-period=24h1s"},
 			wantErrs: []error{errInvalidCleanupResyncPeriod},
 		},
+		"webhook port zero": {
+			args:     []string{"--webhook-port=0"},
+			wantErrs: []error{errInvalidWebhookPort},
+		},
+		"negative webhook port": {
+			args:     []string{"--webhook-port=-1"},
+			wantErrs: []error{errInvalidWebhookPort},
+		},
+		"webhook port above 65535": {
+			args:     []string{"--webhook-port=65536"},
+			wantErrs: []error{errInvalidWebhookPort},
+		},
 		"all flags invalid": {
 			args:     []string{"--managed-resources=", "--teardown-timeout=2h", "--cleanup-resync-period=10s"},
 			wantErrs: []error{errInvalidManagedResources, errInvalidTeardownTimeout, errInvalidCleanupResyncPeriod},
@@ -226,6 +394,16 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantCleanupResyncPeriod, cfg.CleanupResyncPeriod); diff != "" {
 				t.Errorf("unexpected CleanupResyncPeriod (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantWebhookPort, cfg.WebhookPort); diff != "" {
+				t.Errorf("unexpected WebhookPort (-want,+got):\n%s", diff)
+			}
+			wantInternalCert := defaultInternalCert
+			if tc.wantInternalCert != nil {
+				wantInternalCert = *tc.wantInternalCert
+			}
+			if diff := cmp.Diff(wantInternalCert, cfg.InternalCertManagement); diff != "" {
+				t.Errorf("unexpected InternalCertManagement (-want,+got):\n%s", diff)
 			}
 		})
 	}

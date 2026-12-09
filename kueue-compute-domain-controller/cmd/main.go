@@ -38,9 +38,11 @@ import (
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/cert"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/config"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
+	webhookv1 "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/webhook/v1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -62,7 +64,6 @@ func main() {
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
-	var webhookPort int
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -79,8 +80,6 @@ func main() {
 	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
 	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
-	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
-		"Defaults to 9443. Set -1 to disable the webhook server.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -106,6 +105,8 @@ func main() {
 		"managedResources", sets.List(cfg.ManagedResources),
 		"teardownTimeout", cfg.TeardownTimeout,
 		"cleanupResyncPeriod", cfg.CleanupResyncPeriod,
+		"webhookPort", cfg.WebhookPort,
+		"internalCertManagement", cfg.InternalCertManagement.Enable,
 	)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -123,16 +124,33 @@ func main() {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
-	// Initial webhook TLS options
-	webhookTLSOpts := tlsOpts
 	webhookServerOptions := webhook.Options{
-		TLSOpts: webhookTLSOpts,
-		Port:    webhookPort,
+		TLSOpts: tlsOpts,
+		Port:    cfg.WebhookPort,
 	}
 
-	if len(webhookCertPath) > 0 {
+	var certOpts cert.Options
+	if cfg.InternalCertManagement.Enable {
+		certDir := webhookCertPath
+		if certDir == "" {
+			certDir = cert.DefaultCertDir
+		}
+		webhookServerOptions.CertDir = certDir
+		webhookServerOptions.CertName = webhookCertName
+		webhookServerOptions.KeyName = webhookCertKey
+		certOpts = cert.Options{
+			Namespace:                        cfg.InternalCertManagement.Namespace,
+			WebhookServiceName:               cfg.InternalCertManagement.WebhookServiceName,
+			WebhookSecretName:                cfg.InternalCertManagement.WebhookSecretName,
+			MutatingWebhookConfigurationName: cfg.InternalCertManagement.MutatingWebhookConfigurationName,
+			CertDir:                          certDir,
+			CertName:                         webhookCertName,
+			KeyName:                          webhookCertKey,
+			HealthProbeBindAddress:           probeAddr,
+		}
+	} else if len(webhookCertPath) > 0 {
 		setupLog.Info("Initializing webhook certificate watcher using provided certificates",
-			"webhook-cert-path", webhookCertPath, "webhook-cert-name", webhookCertName, "webhook-cert-key", webhookCertKey)
+			"webhookCertPath", webhookCertPath, "webhookCertName", webhookCertName, "webhookCertKey", webhookCertKey)
 
 		webhookServerOptions.CertDir = webhookCertPath
 		webhookServerOptions.CertName = webhookCertName
@@ -182,7 +200,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	ctx := ctrl.SetupSignalHandler()
+	setupCtx := ctrl.LoggerInto(ctx, setupLog)
+	kubeConfig := ctrl.GetConfigOrDie()
+
+	if cfg.InternalCertManagement.Enable {
+		if err := cert.BootstrapCerts(setupCtx, kubeConfig, certOpts); err != nil {
+			// A signal cancels ctx. Then the bootstrap error is the result of the shutdown, not a failure.
+			if ctx.Err() != nil {
+				setupLog.Info("Startup interrupted during webhook certificate bootstrap")
+				os.Exit(0)
+			}
+			setupLog.Error(err, "Failed to bootstrap webhook certificates")
+			os.Exit(1)
+		}
+	}
+
+	mgr, err := ctrl.NewManager(kubeConfig, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  cacheOpts,
 		Metrics:                metricsServerOptions,
@@ -207,7 +241,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx := ctrl.SetupSignalHandler()
+	if cfg.InternalCertManagement.Enable {
+		if err := cert.ManageCerts(mgr, certOpts); err != nil {
+			setupLog.Error(err, "Failed to set up webhook certificate rotation")
+			os.Exit(1)
+		}
+	}
 
 	if err := controller.SetupIndexers(ctx, mgr.GetFieldIndexer()); err != nil {
 		setupLog.Error(err, "Failed to set up field indexers")
@@ -234,6 +273,10 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "Cleanup")
 		os.Exit(1)
 	}
+	if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
@@ -242,6 +285,10 @@ func main() {
 	}
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
+		os.Exit(1)
+	}
+	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+		setupLog.Error(err, "Failed to set up webhook ready check")
 		os.Exit(1)
 	}
 
