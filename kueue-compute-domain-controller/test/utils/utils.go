@@ -224,44 +224,33 @@ func ComputeDomainCRDDir() (string, error) {
 	return filepath.Join(dir, "deployments", "helm", "dra-driver-nvidia-gpu", "crds"), nil
 }
 
-// KustomizeBuild renders the Kustomize directory at relDir, relative to the root of this module.
-// See KustomizeBuildDir for the kustomize binary that it runs.
+// KustomizeBuild renders the Kustomize directory at relDir, relative to the root of this module,
+// and returns the manifest that kustomize writes to stdout. It runs the binary that the KUSTOMIZE
+// environment variable names, or bin/kustomize under the root of this module when the variable is
+// not set. It never falls back to another kustomize or kubectl on PATH, so that a test cannot run
+// an unpinned version.
 func KustomizeBuild(relDir string) ([]byte, error) {
 	moduleRoot, err := goModuleDir(controllerModulePath)
 	if err != nil {
 		return nil, err
 	}
-	return KustomizeBuildDir(filepath.Join(moduleRoot, relDir))
-}
-
-// KustomizeBuildDir renders the Kustomize directory at the absolute path absDir and returns the manifest
-// that kustomize writes to stdout. It runs the binary that the KUSTOMIZE environment variable names, or
-// bin/kustomize under the root of this module when the variable is not set. It never falls back to
-// another kustomize or kubectl on PATH, so that a test cannot run an unpinned version.
-func KustomizeBuildDir(absDir string) ([]byte, error) {
-	if !filepath.IsAbs(absDir) {
-		return nil, fmt.Errorf("kustomize directory %q must be an absolute path", absDir)
-	}
+	dir := filepath.Join(moduleRoot, relDir)
 
 	kustomize := os.Getenv(kustomizeEnvVar)
 	if kustomize == "" {
-		moduleRoot, err := goModuleDir(controllerModulePath)
-		if err != nil {
-			return nil, err
-		}
 		kustomize = filepath.Join(moduleRoot, "bin", "kustomize")
 	}
 	if _, err := os.Stat(kustomize); err != nil {
 		return nil, fmt.Errorf("kustomize binary %q is not available; run 'make kustomize': %w", kustomize, err)
 	}
 
-	out, err := exec.Command(kustomize, "build", absDir).Output()
+	out, err := exec.Command(kustomize, "build", dir).Output()
 	if err != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			stderr := strings.TrimSpace(string(exitErr.Stderr))
-			return nil, fmt.Errorf("%s build %s failed: %w: %s", kustomize, absDir, err, stderr)
+			return nil, fmt.Errorf("%s build %s failed: %w: %s", kustomize, dir, err, stderr)
 		}
-		return nil, fmt.Errorf("%s build %s failed: %w", kustomize, absDir, err)
+		return nil, fmt.Errorf("%s build %s failed: %w", kustomize, dir, err)
 	}
 	return out, nil
 }

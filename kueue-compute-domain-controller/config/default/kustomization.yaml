@@ -44,8 +44,6 @@ resources:
 #      to the MutatingWebhookConfiguration (the Pod webhook is a mutating webhook).
 # Keep the `replacements:` key, the [WEBHOOK] namespaceSelector replacement, `- ../webhook`
 # and manager_webhook_patch.yaml as they are.
-# The render test in test/integration/manifests checks the built-in rotator mode. After this
-# switch it fails, so `make test-integration` fails until you adapt or skip that test.
 #- ../certmanager
 # [PROMETHEUS] To enable prometheus monitor, uncomment all sections with 'PROMETHEUS'.
 #- ../prometheus

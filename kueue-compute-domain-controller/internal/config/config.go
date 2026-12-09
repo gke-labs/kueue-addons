@@ -42,6 +42,10 @@ const (
 	minCleanupResyncPeriod     = time.Minute
 	maxCleanupResyncPeriod     = 24 * time.Hour
 
+	defaultWebhookPort = 9443
+	minWebhookPort     = 1
+	maxWebhookPort     = 65535
+
 	defaultInternalCertNamespace       = "kueue-addons-system"
 	defaultInternalCertWebhookService  = "kueue-compute-domain-webhook-service"
 	defaultInternalCertWebhookSecret   = "kueue-compute-domain-webhook-server-cert"
@@ -52,6 +56,7 @@ var (
 	errInvalidManagedResources        = errors.New("invalid --managed-resources")
 	errInvalidTeardownTimeout         = errors.New("invalid --teardown-timeout")
 	errInvalidCleanupResyncPeriod     = errors.New("invalid --cleanup-resync-period")
+	errInvalidWebhookPort             = errors.New("invalid --webhook-port")
 	errInvalidInternalCertNamespace   = errors.New("invalid --internal-cert-namespace")
 	errInvalidInternalCertServiceName = errors.New("invalid --internal-cert-webhook-service-name")
 	errInvalidInternalCertSecretName  = errors.New("invalid --internal-cert-webhook-secret-name")
@@ -96,6 +101,9 @@ type Config struct {
 	// CleanupResyncPeriod is the periodic resync interval for managed ComputeDomain objects.
 	CleanupResyncPeriod time.Duration
 
+	// WebhookPort is the port that the webhook server listens on.
+	WebhookPort int
+
 	// InternalCertManagement holds configuration for built-in webhook TLS certificate rotation.
 	InternalCertManagement InternalCertManagement
 }
@@ -106,6 +114,7 @@ func New() *Config {
 		managedResourcesRaw: defaultManagedResources,
 		TeardownTimeout:     defaultTeardownTimeout,
 		CleanupResyncPeriod: defaultCleanupResyncPeriod,
+		WebhookPort:         defaultWebhookPort,
 		InternalCertManagement: InternalCertManagement{
 			Enable:                           false,
 			Namespace:                        defaultInternalCertNamespace,
@@ -137,6 +146,12 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"cleanup-resync-period",
 		c.CleanupResyncPeriod,
 		"Periodic resync interval for managed ComputeDomain objects (1m to 24h).",
+	)
+	fs.IntVar(
+		&c.WebhookPort,
+		"webhook-port",
+		c.WebhookPort,
+		"Port that the webhook server listens on (1 to 65535).",
 	)
 	fs.BoolVar(
 		&c.InternalCertManagement.Enable,
@@ -198,6 +213,16 @@ func (c *Config) Validate() error {
 			minCleanupResyncPeriod,
 			maxCleanupResyncPeriod,
 			c.CleanupResyncPeriod,
+		))
+	}
+
+	if c.WebhookPort < minWebhookPort || c.WebhookPort > maxWebhookPort {
+		allErrs = append(allErrs, fmt.Errorf(
+			"%w: must be between %d and %d, got %d",
+			errInvalidWebhookPort,
+			minWebhookPort,
+			maxWebhookPort,
+			c.WebhookPort,
 		))
 	}
 

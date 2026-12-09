@@ -48,6 +48,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 		wantManaged             sets.Set[corev1.ResourceName]
 		wantTeardownTimeout     time.Duration
 		wantCleanupResyncPeriod time.Duration
+		wantWebhookPort         int
 		wantInternalCert        *InternalCertManagement
 		wantErrs                []error
 	}{
@@ -55,12 +56,14 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"internal cert management enabled with defaults": {
 			args:                    []string{enableInternalCertFlag},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 			wantInternalCert: &InternalCertManagement{
 				Enable:                           true,
 				Namespace:                        "kueue-addons-system",
@@ -80,6 +83,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 			wantInternalCert: &InternalCertManagement{
 				Enable:                           true,
 				Namespace:                        "custom-ns",
@@ -99,6 +103,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 			wantInternalCert: &InternalCertManagement{
 				Enable: false,
 			},
@@ -177,6 +182,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"maximum 8 unique resources": {
 			args: []string{
@@ -188,30 +194,56 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"teardown timeout zero disables active pod wait": {
 			args:                    []string{"--teardown-timeout=0s"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     0,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"teardown timeout at upper bound 1h": {
 			args:                    []string{"--teardown-timeout=1h"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     time.Hour,
 			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"cleanup resync period at lower bound 1m": {
 			args:                    []string{"--cleanup-resync-period=1m"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: time.Minute,
+			wantWebhookPort:         9443,
 		},
 		"cleanup resync period at upper bound 24h": {
 			args:                    []string{"--cleanup-resync-period=24h"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 			wantTeardownTimeout:     5 * time.Minute,
 			wantCleanupResyncPeriod: 24 * time.Hour,
+			wantWebhookPort:         9443,
+		},
+		"custom webhook port": {
+			args:                    []string{"--webhook-port=8443"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         8443,
+		},
+		"webhook port at lower bound 1": {
+			args:                    []string{"--webhook-port=1"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         1,
+		},
+		"webhook port at upper bound 65535": {
+			args:                    []string{"--webhook-port=65535"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         65535,
 		},
 		"empty managed resources": {
 			args:     []string{"--managed-resources="},
@@ -309,6 +341,18 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			args:     []string{"--cleanup-resync-period=24h1s"},
 			wantErrs: []error{errInvalidCleanupResyncPeriod},
 		},
+		"webhook port zero": {
+			args:     []string{"--webhook-port=0"},
+			wantErrs: []error{errInvalidWebhookPort},
+		},
+		"negative webhook port": {
+			args:     []string{"--webhook-port=-1"},
+			wantErrs: []error{errInvalidWebhookPort},
+		},
+		"webhook port above 65535": {
+			args:     []string{"--webhook-port=65536"},
+			wantErrs: []error{errInvalidWebhookPort},
+		},
 		"all flags invalid": {
 			args:     []string{"--managed-resources=", "--teardown-timeout=2h", "--cleanup-resync-period=10s"},
 			wantErrs: []error{errInvalidManagedResources, errInvalidTeardownTimeout, errInvalidCleanupResyncPeriod},
@@ -350,6 +394,9 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantCleanupResyncPeriod, cfg.CleanupResyncPeriod); diff != "" {
 				t.Errorf("unexpected CleanupResyncPeriod (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantWebhookPort, cfg.WebhookPort); diff != "" {
+				t.Errorf("unexpected WebhookPort (-want,+got):\n%s", diff)
 			}
 			wantInternalCert := defaultInternalCert
 			if tc.wantInternalCert != nil {

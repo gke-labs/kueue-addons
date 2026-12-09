@@ -77,7 +77,7 @@ The webhook server needs a TLS serving certificate. These flags control the serv
 
 | Flag | Purpose |
 | --- | --- |
-| `--webhook-port` | Port of the webhook server. The default is `9443`. The value `-1` turns the webhook server off. |
+| `--webhook-port` | Port of the webhook server. The default is `9443`. The range is `1` to `65535`. |
 | `--webhook-cert-path` | Directory that contains the serving certificate and key. |
 | `--enable-internal-cert-management` | Turns on the internal certificate rotator. The default is `false`. |
 | `--internal-cert-namespace` | Namespace of the webhook Service and of the certificate Secret. |
@@ -92,7 +92,7 @@ There are two certificate modes:
 - **Internal rotator.** This mode is on by default in `config/default`. The manager generates the certificate, stores it in the Secret, and injects the CA bundle into the `MutatingWebhookConfiguration`. `config/default` sets the four `--internal-cert-*` flags for you. The namespace comes from the downward API. The three names come from kustomize replacements, so they follow `namespace` and `namePrefix` in `config/default/kustomization.yaml`. An overlay that changes the namespace or adds a prefix on top of `config/default` does not update the three names or the namespace in the webhook `namespaceSelector`.
 - **cert-manager.** cert-manager issues the certificate and injects the CA bundle. To switch, follow the `[CERTMANAGER]` steps in the comments of `config/default/kustomization.yaml`. Install cert-manager with its CA injector first.
 
-`make run` starts the manager with `--webhook-port=-1`. A local run has no serving certificate, so the webhook server is off.
+`make run` starts the webhook server too, so a local run needs a serving certificate. Before you run it, put `tls.crt` and `tls.key` in `$TMPDIR/k8s-webhook-server/serving-certs`, or in `/tmp/k8s-webhook-server/serving-certs` if `TMPDIR` is not set.
 
 ## Project Distribution
 

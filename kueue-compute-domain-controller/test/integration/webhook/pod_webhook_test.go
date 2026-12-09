@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
 
 const (
@@ -51,49 +52,20 @@ var _ = ginkgo.Describe("Pod Mutating Webhook", func() {
 	ginkgo.It(
 		"injects ResourceClaimTemplate and container claim refs while preserving existing claims",
 		func(ctx ginkgo.SpecContext) {
-			pod := &corev1.Pod{
-				GenerateName: "labeled-pod-",
-				Namespace:    ns.Name,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "cd-template-1",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "gpu-init,trainer",
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:              existingClaimName,
-							ResourceClaimName: new("preexisting-rc"),
-						},
-					},
-					InitContainers: []corev1.Container{
-						{
-							Name:  "gpu-init",
-							Image: testPodImage,
-						},
-						{
-							Name:  "plain-init",
-							Image: testPodImage,
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name:  trainerContainer,
-							Image: testPodImage,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: existingClaimName},
-								},
-							},
-						},
-						{
-							Name:  "sidecar",
-							Image: testPodImage,
-						},
-					},
-				},
-			}
+			pod := utiltesting.MakePod("", ns.Name).
+				GenerateName("labeled-pod-").
+				Label(constants.PodComputeDomainLabel, "cd-template-1").
+				Annotation(constants.PodContainersAnnotation, "gpu-init,trainer").
+				PodResourceClaims(corev1.PodResourceClaim{
+					Name:              existingClaimName,
+					ResourceClaimName: new("preexisting-rc"),
+				}).
+				InitContainer("gpu-init").
+				InitContainer("plain-init").
+				Container(trainerContainer, corev1.ResourceClaim{Name: existingClaimName}).
+				Container("sidecar").
+				Image(testPodImage).
+				Obj()
 
 			gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 
@@ -125,41 +97,15 @@ var _ = ginkgo.Describe("Pod Mutating Webhook", func() {
 	ginkgo.It(
 		"is idempotent when matching claim template exists and adds missing container refs",
 		func(ctx ginkgo.SpecContext) {
-			pod := &corev1.Pod{
-				GenerateName: "idempotent-pod-",
-				Namespace:    ns.Name,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "cd-template-idempotent",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "gpu-init,trainer",
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new("cd-template-idempotent"),
-						},
-					},
-					InitContainers: []corev1.Container{
-						{
-							Name:  "gpu-init",
-							Image: testPodImage,
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name:  trainerContainer,
-							Image: testPodImage,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-				},
-			}
+			pod := utiltesting.MakePod("", ns.Name).
+				GenerateName("idempotent-pod-").
+				Label(constants.PodComputeDomainLabel, "cd-template-idempotent").
+				Annotation(constants.PodContainersAnnotation, "gpu-init,trainer").
+				ResourceClaimTemplate(constants.PodResourceClaimName, "cd-template-idempotent").
+				InitContainer("gpu-init").
+				Container(trainerContainer, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Image(testPodImage).
+				Obj()
 
 			gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 
@@ -182,18 +128,11 @@ var _ = ginkgo.Describe("Pod Mutating Webhook", func() {
 	)
 
 	ginkgo.It("does not inject claims into Pods without the compute-domain label", func(ctx ginkgo.SpecContext) {
-		pod := &corev1.Pod{
-			GenerateName: "unlabeled-pod-",
-			Namespace:    ns.Name,
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name:  appContainer,
-						Image: testPodImage,
-					},
-				},
-			},
-		}
+		pod := utiltesting.MakePod("", ns.Name).
+			GenerateName("unlabeled-pod-").
+			Container(appContainer).
+			Image(testPodImage).
+			Obj()
 
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 
@@ -206,21 +145,12 @@ var _ = ginkgo.Describe("Pod Mutating Webhook", func() {
 	ginkgo.It("bypasses Pods in kube-system due to namespaceSelector", func(ctx ginkgo.SpecContext) {
 		// Include the compute-domain label without the containers annotation: if the webhook
 		// were invoked, it would reject this Pod.
-		pod := &corev1.Pod{
-			GenerateName: "kube-system-pod-",
-			Namespace:    metav1.NamespaceSystem,
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: "cd-ignored",
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name:  appContainer,
-						Image: testPodImage,
-					},
-				},
-			},
-		}
+		pod := utiltesting.MakePod("", metav1.NamespaceSystem).
+			GenerateName("kube-system-pod-").
+			Label(constants.PodComputeDomainLabel, "cd-ignored").
+			Container(appContainer).
+			Image(testPodImage).
+			Obj()
 
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
@@ -242,21 +172,12 @@ var _ = ginkgo.Describe("Pod Mutating Webhook", func() {
 
 		// Include the compute-domain label without the containers annotation: if the webhook
 		// were invoked, it would reject this Pod.
-		pod := &corev1.Pod{
-			GenerateName: "controller-ns-pod-",
-			Namespace:    controllerNamespace,
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: "cd-ignored",
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{
-					{
-						Name:  appContainer,
-						Image: testPodImage,
-					},
-				},
-			},
-		}
+		pod := utiltesting.MakePod("", controllerNamespace).
+			GenerateName("controller-ns-pod-").
+			Label(constants.PodComputeDomainLabel, "cd-ignored").
+			Container(appContainer).
+			Image(testPodImage).
+			Obj()
 
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
@@ -268,6 +189,12 @@ var _ = ginkgo.Describe("Pod Mutating Webhook", func() {
 		gomega.Expect(got.Spec.ResourceClaims).To(gomega.BeEmpty())
 		gomega.Expect(got.Spec.Containers[0].Resources.Claims).To(gomega.BeEmpty())
 	})
+
+	// basePod is a labeled Pod template without a namespace and without the containers annotation.
+	basePod := utiltesting.MakePod("", "").
+		Label(constants.PodComputeDomainLabel, testTemplate).
+		Container(trainerContainer).
+		Image(testPodImage)
 
 	ginkgo.DescribeTable("rejects invalid labeled Pods on create",
 		func(ctx ginkgo.SpecContext, template *corev1.Pod, wantErrSubstr string) {
@@ -283,124 +210,69 @@ var _ = ginkgo.Describe("Pod Mutating Webhook", func() {
 			)
 			gomega.Expect(err.Error()).To(gomega.ContainSubstring(wantErrSubstr))
 		},
-		ginkgo.Entry("empty compute-domain label value", &corev1.Pod{
-			GenerateName: "empty-label-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: "",
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: trainerContainer,
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "metadata.labels["+constants.PodComputeDomainLabel+"]: Invalid value: \"\": must not be empty"),
-		ginkgo.Entry("compute-domain label value that is not a DNS-1123 label", &corev1.Pod{
-			GenerateName: "bad-label-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: "Bad_Name",
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: trainerContainer,
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "metadata.labels["+constants.PodComputeDomainLabel+"]: Invalid value: \"Bad_Name\""),
-		ginkgo.Entry("missing containers annotation", &corev1.Pod{
-			GenerateName: "missing-annotation-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: testTemplate,
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "required when label"),
-		ginkgo.Entry("empty containers annotation", &corev1.Pod{
-			GenerateName: "empty-annotation-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: testTemplate,
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: "",
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "metadata.annotations["+constants.PodContainersAnnotation+"]: Invalid value: \"\": must not be empty"),
-		ginkgo.Entry("whitespace in containers annotation", &corev1.Pod{
-			GenerateName: "bad-annotation-ws-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: testTemplate,
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: "trainer, ",
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "must not contain whitespace"),
-		ginkgo.Entry("duplicate container in containers annotation", &corev1.Pod{
-			GenerateName: "dup-annotation-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: testTemplate,
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: "trainer,trainer",
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "duplicate container name"),
-		ginkgo.Entry("unknown container name in containers annotation", &corev1.Pod{
-			GenerateName: "unknown-container-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: testTemplate,
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: "trainer,missing",
-			},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "container not found"),
-		ginkgo.Entry("conflicting existing claim with different template name", &corev1.Pod{
-			GenerateName: "conflict-template-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: "cd-template-want",
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: trainerContainer,
-			},
-			Spec: corev1.PodSpec{
-				ResourceClaims: []corev1.PodResourceClaim{
-					{
-						Name:                      constants.PodResourceClaimName,
-						ResourceClaimTemplateName: new("cd-template-other"),
-					},
-				},
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "spec.resourceClaims[0].name: Invalid value: \""+constants.PodResourceClaimName+
-			"\": is reserved for the ComputeDomain ResourceClaimTemplate \"cd-template-want\""),
-		ginkgo.Entry("conflicting existing claim with ResourceClaimName source", &corev1.Pod{
-			GenerateName: "conflict-claim-name-",
-			Labels: map[string]string{
-				constants.PodComputeDomainLabel: "cd-template-want",
-			},
-			Annotations: map[string]string{
-				constants.PodContainersAnnotation: trainerContainer,
-			},
-			Spec: corev1.PodSpec{
-				ResourceClaims: []corev1.PodResourceClaim{
-					{
-						Name:              constants.PodResourceClaimName,
-						ResourceClaimName: new("some-claim"),
-					},
-				},
-				Containers: []corev1.Container{{Name: trainerContainer, Image: testPodImage}},
-			},
-		}, "spec.resourceClaims[0].name: Invalid value: \""+constants.PodResourceClaimName+
-			"\": is reserved for the ComputeDomain ResourceClaimTemplate \"cd-template-want\""),
+		ginkgo.Entry("empty compute-domain label value",
+			basePod.Clone().
+				GenerateName("empty-label-").
+				Label(constants.PodComputeDomainLabel, "").
+				Annotation(constants.PodContainersAnnotation, trainerContainer).
+				Obj(),
+			"metadata.labels["+constants.PodComputeDomainLabel+"]: Invalid value: \"\": must not be empty"),
+		ginkgo.Entry("compute-domain label value that is not a DNS-1123 label",
+			basePod.Clone().
+				GenerateName("bad-label-").
+				Label(constants.PodComputeDomainLabel, "Bad_Name").
+				Annotation(constants.PodContainersAnnotation, trainerContainer).
+				Obj(),
+			"metadata.labels["+constants.PodComputeDomainLabel+"]: Invalid value: \"Bad_Name\""),
+		ginkgo.Entry("missing containers annotation",
+			basePod.Clone().
+				GenerateName("missing-annotation-").
+				Obj(),
+			"required when label"),
+		ginkgo.Entry("empty containers annotation",
+			basePod.Clone().
+				GenerateName("empty-annotation-").
+				Annotation(constants.PodContainersAnnotation, "").
+				Obj(),
+			"metadata.annotations["+constants.PodContainersAnnotation+"]: Invalid value: \"\": must not be empty"),
+		ginkgo.Entry("whitespace in containers annotation",
+			basePod.Clone().
+				GenerateName("bad-annotation-ws-").
+				Annotation(constants.PodContainersAnnotation, "trainer, ").
+				Obj(),
+			"must not contain whitespace"),
+		ginkgo.Entry("duplicate container in containers annotation",
+			basePod.Clone().
+				GenerateName("dup-annotation-").
+				Annotation(constants.PodContainersAnnotation, "trainer,trainer").
+				Obj(),
+			"duplicate container name"),
+		ginkgo.Entry("unknown container name in containers annotation",
+			basePod.Clone().
+				GenerateName("unknown-container-").
+				Annotation(constants.PodContainersAnnotation, "trainer,missing").
+				Obj(),
+			"container not found"),
+		ginkgo.Entry("conflicting existing claim with different template name",
+			basePod.Clone().
+				GenerateName("conflict-template-").
+				Label(constants.PodComputeDomainLabel, "cd-template-want").
+				Annotation(constants.PodContainersAnnotation, trainerContainer).
+				ResourceClaimTemplate(constants.PodResourceClaimName, "cd-template-other").
+				Obj(),
+			"spec.resourceClaims[0].name: Invalid value: \""+constants.PodResourceClaimName+
+				"\": is reserved for the ComputeDomain ResourceClaimTemplate \"cd-template-want\""),
+		ginkgo.Entry("conflicting existing claim with ResourceClaimName source",
+			basePod.Clone().
+				GenerateName("conflict-claim-name-").
+				Label(constants.PodComputeDomainLabel, "cd-template-want").
+				Annotation(constants.PodContainersAnnotation, trainerContainer).
+				PodResourceClaims(corev1.PodResourceClaim{
+					Name:              constants.PodResourceClaimName,
+					ResourceClaimName: new("some-claim"),
+				}).
+				Obj(),
+			"spec.resourceClaims[0].name: Invalid value: \""+constants.PodResourceClaimName+
+				"\": is reserved for the ComputeDomain ResourceClaimTemplate \"cd-template-want\""),
 	)
 })

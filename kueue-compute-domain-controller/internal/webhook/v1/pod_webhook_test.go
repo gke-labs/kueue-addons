@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
 
 const (
@@ -56,539 +57,160 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 		wantErrMessage string
 	}{
 		"pod without label is a no-op": {
-			pod: &corev1.Pod{
-				Name:      "unlabeled-pod",
-				Namespace: testNamespace,
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerApp}},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "unlabeled-pod",
-				Namespace: testNamespace,
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerApp}},
-				},
-			},
+			pod: utiltesting.MakePod("unlabeled-pod", testNamespace).
+				Container(testContainerApp).
+				Obj(),
+			wantPod: utiltesting.MakePod("unlabeled-pod", testNamespace).
+				Container(testContainerApp).
+				Obj(),
 		},
 		"pod without label and invalid annotation is still a no-op": {
-			pod: &corev1.Pod{
-				Name:      "unlabeled-with-bad-annotation",
-				Namespace: testNamespace,
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "missing,missing",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerApp}},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "unlabeled-with-bad-annotation",
-				Namespace: testNamespace,
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "missing,missing",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerApp}},
-				},
-			},
+			pod: utiltesting.MakePod("unlabeled-with-bad-annotation", testNamespace).
+				Annotation(constants.PodContainersAnnotation, "missing,missing").
+				Container(testContainerApp).
+				Obj(),
+			wantPod: utiltesting.MakePod("unlabeled-with-bad-annotation", testNamespace).
+				Annotation(constants.PodContainersAnnotation, "missing,missing").
+				Container(testContainerApp).
+				Obj(),
 		},
 		"injects claim and container reference into single container": {
-			pod: &corev1.Pod{
-				Name:      "gpu-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "gpu-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("gpu-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
+			wantPod: utiltesting.MakePod("gpu-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Obj(),
 		},
 		"injects claim into listed init and regular containers and leaves unlisted containers untouched": {
-			pod: &corev1.Pod{
-				GenerateName: "job-pod-",
-				Namespace:    testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "init-gpu,trainer",
-				},
-				Spec: corev1.PodSpec{
-					InitContainers: []corev1.Container{
-						{Name: "init-cpu"},
-						{Name: testContainerInit},
-					},
-					Containers: []corev1.Container{
-						{Name: testContainerTrain},
-						{Name: testContainerSide},
-					},
-				},
-			},
-			wantPod: &corev1.Pod{
-				GenerateName: "job-pod-",
-				Namespace:    testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "init-gpu,trainer",
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					InitContainers: []corev1.Container{
-						{Name: "init-cpu"},
-						{
-							Name: testContainerInit,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-						{Name: testContainerSide},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("", testNamespace).
+				GenerateName("job-pod-").
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "init-gpu,trainer").
+				InitContainer("init-cpu").
+				InitContainer(testContainerInit).
+				Container(testContainerTrain).
+				Container(testContainerSide).
+				Obj(),
+			wantPod: utiltesting.MakePod("", testNamespace).
+				GenerateName("job-pod-").
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "init-gpu,trainer").
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				InitContainer("init-cpu").
+				InitContainer(testContainerInit, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Container(testContainerSide).
+				Obj(),
 		},
 		"preserves existing pod and container resource claims": {
-			pod: &corev1.Pod{
-				Name:      "pod-with-existing-claims",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      testUserClaim,
-							ResourceClaimTemplateName: new(testUserTemplate),
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: testUserClaim, Request: "gpu-req"},
-								},
-							},
-						},
-						{
-							Name: testContainerSide,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: testUserClaim},
-								},
-							},
-						},
-					},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "pod-with-existing-claims",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      testUserClaim,
-							ResourceClaimTemplateName: new(testUserTemplate),
-						},
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: testUserClaim, Request: "gpu-req"},
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-						{
-							Name: testContainerSide,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: testUserClaim},
-								},
-							},
-						},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("pod-with-existing-claims", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(testUserClaim, testUserTemplate).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: testUserClaim, Request: "gpu-req"}).
+				Container(testContainerSide, corev1.ResourceClaim{Name: testUserClaim}).
+				Obj(),
+			wantPod: utiltesting.MakePod("pod-with-existing-claims", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(testUserClaim, testUserTemplate).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				Container(
+					testContainerTrain,
+					corev1.ResourceClaim{Name: testUserClaim, Request: "gpu-req"},
+					corev1.ResourceClaim{Name: constants.PodResourceClaimName},
+				).
+				Container(testContainerSide, corev1.ResourceClaim{Name: testUserClaim}).
+				Obj(),
 		},
 		"idempotent when matching pod claim exists and adds missing container references": {
-			pod: &corev1.Pod{
-				Name:      "partially-injected-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "init-gpu,trainer,worker",
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					InitContainers: []corev1.Container{
-						{Name: testContainerInit},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-						{Name: testContainerWorker},
-					},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "partially-injected-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "init-gpu,trainer,worker",
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					InitContainers: []corev1.Container{
-						{
-							Name: testContainerInit,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-						{
-							Name: testContainerWorker,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("partially-injected-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "init-gpu,trainer,worker").
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				InitContainer(testContainerInit).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Container(testContainerWorker).
+				Obj(),
+			wantPod: utiltesting.MakePod("partially-injected-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "init-gpu,trainer,worker").
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				InitContainer(testContainerInit, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Container(testContainerWorker, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Obj(),
 		},
 		"idempotent no-op when matching pod claim and all container references already exist": {
-			pod: &corev1.Pod{
-				Name:      "already-injected-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "already-injected-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("already-injected-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Obj(),
+			wantPod: utiltesting.MakePod("already-injected-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Obj(),
 		},
 		"keeps existing container reference that sets Request and adds no second reference": {
-			pod: &corev1.Pod{
-				Name:      "container-ref-with-request",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName, Request: "channel-req"},
-								},
-							},
-						},
-					},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "container-ref-with-request",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName, Request: "channel-req"},
-								},
-							},
-						},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("container-ref-with-request", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName, Request: "channel-req"}).
+				Obj(),
+			wantPod: utiltesting.MakePod("container-ref-with-request", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName, Request: "channel-req"}).
+				Obj(),
 		},
 		"accepts two matching pod claim entries and adds no third entry": {
-			pod: &corev1.Pod{
-				Name:      "duplicate-matching-pod-claims",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "duplicate-matching-pod-claims",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("duplicate-matching-pod-claims", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				Container(testContainerTrain).
+				Obj(),
+			wantPod: utiltesting.MakePod("duplicate-matching-pod-claims", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Obj(),
 		},
 		"injects reference into init and regular containers that share a listed name": {
-			pod: &corev1.Pod{
-				Name:      "same-name-init-and-regular",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					InitContainers: []corev1.Container{{Name: testContainerTrain}},
-					Containers:     []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
-			wantPod: &corev1.Pod{
-				Name:      "same-name-init-and-regular",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					InitContainers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name: testContainerTrain,
-							Resources: corev1.ResourceRequirements{
-								Claims: []corev1.ResourceClaim{
-									{Name: constants.PodResourceClaimName},
-								},
-							},
-						},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("same-name-init-and-regular", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				InitContainer(testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
+			wantPod: utiltesting.MakePod("same-name-init-and-regular", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				InitContainer(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Container(testContainerTrain, corev1.ResourceClaim{Name: constants.PodResourceClaimName}).
+				Obj(),
 		},
 		"rejects pod without name and reports generateName in the error message": {
-			pod: &corev1.Pod{
-				GenerateName: "generated-pod-",
-				Namespace:    testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("", testNamespace).
+				GenerateName("generated-pod-").
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -599,19 +221,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			wantErrMessage: `Pod "generated-pod-" is invalid: metadata.annotations[compute-domain.kueue-addons.gke.io/containers]: Required value: required when label "compute-domain.kueue-addons.gke.io/name" is set`,
 		},
 		"rejects empty label value": {
-			pod: &corev1.Pod{
-				Name:      "empty-label",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("empty-label", testNamespace).
+				Label(constants.PodComputeDomainLabel, "").
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -621,19 +235,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects whitespace-only label value": {
-			pod: &corev1.Pod{
-				Name:      "whitespace-label",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "   ",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("whitespace-label", testNamespace).
+				Label(constants.PodComputeDomainLabel, "   ").
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -643,19 +249,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects label value containing whitespace": {
-			pod: &corev1.Pod{
-				Name:      "label-with-space",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "train x7k2p",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("label-with-space", testNamespace).
+				Label(constants.PodComputeDomainLabel, "train x7k2p").
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -665,19 +263,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects label value not matching DNS-1123 label (uppercase and underscore)": {
-			pod: &corev1.Pod{
-				Name:      "label-invalid-chars",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "Train_X7k2p",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("label-invalid-chars", testNamespace).
+				Label(constants.PodComputeDomainLabel, "Train_X7k2p").
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -687,19 +277,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects label value containing dots": {
-			pod: &corev1.Pod{
-				Name:      "label-with-dot",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "train.x7k2p",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("label-with-dot", testNamespace).
+				Label(constants.PodComputeDomainLabel, "train.x7k2p").
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -709,19 +291,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects label value exceeding 63 characters": {
-			pod: &corev1.Pod{
-				Name:      "label-too-long",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: "a234567890123456789012345678901234567890123456789012345678901234",
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("label-too-long", testNamespace).
+				Label(constants.PodComputeDomainLabel, "a234567890123456789012345678901234567890123456789012345678901234").
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -731,16 +305,10 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects missing containers annotation": {
-			pod: &corev1.Pod{
-				Name:      "missing-annotation",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("missing-annotation", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -750,19 +318,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects empty containers annotation": {
-			pod: &corev1.Pod{
-				Name:      "empty-annotation",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("empty-annotation", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "").
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -772,19 +332,12 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects containers annotation with whitespace": {
-			pod: &corev1.Pod{
-				Name:      "spaces-annotation",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "trainer, worker",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}, {Name: testContainerWorker}},
-				},
-			},
+			pod: utiltesting.MakePod("spaces-annotation", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "trainer, worker").
+				Container(testContainerTrain).
+				Container(testContainerWorker).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -794,19 +347,12 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects containers annotation with empty segment": {
-			pod: &corev1.Pod{
-				Name:      "empty-segment-annotation",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "trainer,,worker",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}, {Name: testContainerWorker}},
-				},
-			},
+			pod: utiltesting.MakePod("empty-segment-annotation", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "trainer,,worker").
+				Container(testContainerTrain).
+				Container(testContainerWorker).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -816,19 +362,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects containers annotation with duplicate container name": {
-			pod: &corev1.Pod{
-				Name:      "duplicate-annotation",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "trainer,trainer",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("duplicate-annotation", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "trainer,trainer").
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -838,19 +376,11 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects unknown container name in annotation": {
-			pod: &corev1.Pod{
-				Name:      "unknown-container",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "trainer,nonexistent",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("unknown-container", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "trainer,nonexistent").
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -860,22 +390,12 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects container that exists only as ephemeral container": {
-			pod: &corev1.Pod{
-				Name:      "ephemeral-only",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: "debug-ephemeral",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-					EphemeralContainers: []corev1.EphemeralContainer{
-						{Name: "debug-ephemeral"},
-					},
-				},
-			},
+			pod: utiltesting.MakePod("ephemeral-only", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, "debug-ephemeral").
+				Container(testContainerTrain).
+				EphemeralContainers(corev1.EphemeralContainer{Name: "debug-ephemeral"}).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -885,25 +405,12 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects conflicting claim with different ResourceClaimTemplateName": {
-			pod: &corev1.Pod{
-				Name:      "different-template",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testOtherCDName),
-						},
-					},
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("different-template", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testOtherCDName).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -914,25 +421,15 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			wantErrMessage: `Pod "different-template" is invalid: spec.resourceClaims[0].name: Invalid value: "kueue-addons-compute-domain-channel": is reserved for the ComputeDomain ResourceClaimTemplate "train-x7k2p" that this controller injects; remove or rename this entry`,
 		},
 		"rejects conflicting claim with ResourceClaimName set": {
-			pod: &corev1.Pod{
-				Name:      "claim-name-set",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:              constants.PodResourceClaimName,
-							ResourceClaimName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("claim-name-set", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				PodResourceClaims(corev1.PodResourceClaim{
+					Name:              constants.PodResourceClaimName,
+					ResourceClaimName: new(testCDName),
+				}).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -942,26 +439,16 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects conflicting claim with both ResourceClaimName and matching ResourceClaimTemplateName set": {
-			pod: &corev1.Pod{
-				Name:      "both-sources-set",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimName:         new("existing-claim"),
-							ResourceClaimTemplateName: new(testCDName),
-						},
-					},
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("both-sources-set", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				PodResourceClaims(corev1.PodResourceClaim{
+					Name:                      constants.PodResourceClaimName,
+					ResourceClaimName:         new("existing-claim"),
+					ResourceClaimTemplateName: new(testCDName),
+				}).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -971,24 +458,12 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects conflicting claim with nil source": {
-			pod: &corev1.Pod{
-				Name:      "nil-source-claim",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name: constants.PodResourceClaimName,
-						},
-					},
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("nil-source-claim", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				PodResourceClaims(corev1.PodResourceClaim{Name: constants.PodResourceClaimName}).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -998,29 +473,13 @@ func TestPodCustomDefaulterDefault(t *testing.T) {
 			},
 		},
 		"rejects conflicting claim even after another matching claim entry": {
-			pod: &corev1.Pod{
-				Name:      "duplicate-pod-claims-second-conflicts",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					ResourceClaims: []corev1.PodResourceClaim{
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testCDName),
-						},
-						{
-							Name:                      constants.PodResourceClaimName,
-							ResourceClaimTemplateName: new(testOtherCDName),
-						},
-					},
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("duplicate-pod-claims-second-conflicts", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testCDName).
+				ResourceClaimTemplate(constants.PodResourceClaimName, testOtherCDName).
+				Container(testContainerTrain).
+				Obj(),
 			wantReason: metav1.StatusReasonInvalid,
 			wantCauses: []metav1.StatusCause{
 				{
@@ -1112,19 +571,11 @@ func TestPodWebhookAdmissionHandler(t *testing.T) {
 		wantMessage   string
 	}{
 		"allows and patches managed pod": {
-			pod: &corev1.Pod{
-				Name:      "managed-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Annotations: map[string]string{
-					constants.PodContainersAnnotation: testContainerTrain,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("managed-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Annotation(constants.PodContainersAnnotation, testContainerTrain).
+				Container(testContainerTrain).
+				Obj(),
 			wantAllowed: true,
 			wantPatches: []patchOperation{
 				{Operation: "add", Path: "/spec/resourceClaims"},
@@ -1132,26 +583,16 @@ func TestPodWebhookAdmissionHandler(t *testing.T) {
 			},
 		},
 		"allows unmanaged pod without patches": {
-			pod: &corev1.Pod{
-				Name:      "unmanaged-pod",
-				Namespace: testNamespace,
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerApp}},
-				},
-			},
+			pod: utiltesting.MakePod("unmanaged-pod", testNamespace).
+				Container(testContainerApp).
+				Obj(),
 			wantAllowed: true,
 		},
 		"denies invalid managed pod with HTTP 422 Invalid": {
-			pod: &corev1.Pod{
-				Name:      "invalid-pod",
-				Namespace: testNamespace,
-				Labels: map[string]string{
-					constants.PodComputeDomainLabel: testCDName,
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: testContainerTrain}},
-				},
-			},
+			pod: utiltesting.MakePod("invalid-pod", testNamespace).
+				Label(constants.PodComputeDomainLabel, testCDName).
+				Container(testContainerTrain).
+				Obj(),
 			wantAllowed:   false,
 			wantCode:      http.StatusUnprocessableEntity,
 			wantErrReason: metav1.StatusReasonInvalid,

@@ -64,7 +64,6 @@ func main() {
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
-	var webhookPort int
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -81,8 +80,6 @@ func main() {
 	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
 	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
-	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
-		"Defaults to 9443. Set -1 to disable the webhook server.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -108,6 +105,7 @@ func main() {
 		"managedResources", sets.List(cfg.ManagedResources),
 		"teardownTimeout", cfg.TeardownTimeout,
 		"cleanupResyncPeriod", cfg.CleanupResyncPeriod,
+		"webhookPort", cfg.WebhookPort,
 		"internalCertManagement", cfg.InternalCertManagement.Enable,
 	)
 
@@ -126,48 +124,40 @@ func main() {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
-	var webhookServer webhook.Server
+	webhookServerOptions := webhook.Options{
+		TLSOpts: tlsOpts,
+		Port:    cfg.WebhookPort,
+	}
+
 	var certOpts cert.Options
-	internalCertEnabled := cfg.InternalCertManagement.Enable && webhookPort != -1
-	if cfg.InternalCertManagement.Enable && webhookPort == -1 {
-		setupLog.Info("Webhook server is disabled; skipping internal certificate management")
+	if cfg.InternalCertManagement.Enable {
+		certDir := webhookCertPath
+		if certDir == "" {
+			certDir = cert.DefaultCertDir
+		}
+		webhookServerOptions.CertDir = certDir
+		webhookServerOptions.CertName = webhookCertName
+		webhookServerOptions.KeyName = webhookCertKey
+		certOpts = cert.Options{
+			Namespace:                        cfg.InternalCertManagement.Namespace,
+			WebhookServiceName:               cfg.InternalCertManagement.WebhookServiceName,
+			WebhookSecretName:                cfg.InternalCertManagement.WebhookSecretName,
+			MutatingWebhookConfigurationName: cfg.InternalCertManagement.MutatingWebhookConfigurationName,
+			CertDir:                          certDir,
+			CertName:                         webhookCertName,
+			KeyName:                          webhookCertKey,
+			HealthProbeBindAddress:           probeAddr,
+		}
+	} else if len(webhookCertPath) > 0 {
+		setupLog.Info("Initializing webhook certificate watcher using provided certificates",
+			"webhookCertPath", webhookCertPath, "webhookCertName", webhookCertName, "webhookCertKey", webhookCertKey)
+
+		webhookServerOptions.CertDir = webhookCertPath
+		webhookServerOptions.CertName = webhookCertName
+		webhookServerOptions.KeyName = webhookCertKey
 	}
 
-	if webhookPort != -1 {
-		webhookServerOptions := webhook.Options{
-			TLSOpts: tlsOpts,
-			Port:    webhookPort,
-		}
-
-		if internalCertEnabled {
-			certDir := webhookCertPath
-			if certDir == "" {
-				certDir = cert.DefaultCertDir
-			}
-			webhookServerOptions.CertDir = certDir
-			webhookServerOptions.CertName = webhookCertName
-			webhookServerOptions.KeyName = webhookCertKey
-			certOpts = cert.Options{
-				Namespace:                        cfg.InternalCertManagement.Namespace,
-				WebhookServiceName:               cfg.InternalCertManagement.WebhookServiceName,
-				WebhookSecretName:                cfg.InternalCertManagement.WebhookSecretName,
-				MutatingWebhookConfigurationName: cfg.InternalCertManagement.MutatingWebhookConfigurationName,
-				CertDir:                          certDir,
-				CertName:                         webhookCertName,
-				KeyName:                          webhookCertKey,
-				HealthProbeBindAddress:           probeAddr,
-			}
-		} else if len(webhookCertPath) > 0 {
-			setupLog.Info("Initializing webhook certificate watcher using provided certificates",
-				"webhookCertPath", webhookCertPath, "webhookCertName", webhookCertName, "webhookCertKey", webhookCertKey)
-
-			webhookServerOptions.CertDir = webhookCertPath
-			webhookServerOptions.CertName = webhookCertName
-			webhookServerOptions.KeyName = webhookCertKey
-		}
-
-		webhookServer = webhook.NewServer(webhookServerOptions)
-	}
+	webhookServer := webhook.NewServer(webhookServerOptions)
 
 	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
 	// More info:
@@ -214,7 +204,7 @@ func main() {
 	setupCtx := ctrl.LoggerInto(ctx, setupLog)
 	kubeConfig := ctrl.GetConfigOrDie()
 
-	if internalCertEnabled {
+	if cfg.InternalCertManagement.Enable {
 		if err := cert.BootstrapCerts(setupCtx, kubeConfig, certOpts); err != nil {
 			// A signal cancels ctx. Then the bootstrap error is the result of the shutdown, not a failure.
 			if ctx.Err() != nil {
@@ -251,7 +241,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if internalCertEnabled {
+	if cfg.InternalCertManagement.Enable {
 		if err := cert.ManageCerts(mgr, certOpts); err != nil {
 			setupLog.Error(err, "Failed to set up webhook certificate rotation")
 			os.Exit(1)
@@ -283,11 +273,9 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "Cleanup")
 		os.Exit(1)
 	}
-	if webhookPort != -1 {
-		if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
-			os.Exit(1)
-		}
+	if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
+		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
 
@@ -299,11 +287,9 @@ func main() {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
-	if webhookPort != -1 {
-		if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
-			setupLog.Error(err, "Failed to set up webhook ready check")
-			os.Exit(1)
-		}
+	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+		setupLog.Error(err, "Failed to set up webhook ready check")
+		os.Exit(1)
 	}
 
 	setupLog.Info("Starting manager")
