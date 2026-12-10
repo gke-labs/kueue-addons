@@ -74,9 +74,27 @@ test-integration: manifests generate fmt vet kustomize setup-envtest ## Run inte
 # kubectl kuberc is disabled by default for test isolation; enable with:
 # - KUBECTL_KUBERC=true
 KIND_CLUSTER ?= kueue-compute-domain-test-e2e
+KIND_CONFIG ?= test/e2e/config/kind-config.yaml
+KIND_NODE_IMAGE ?= kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+
+MOKKA_CHART ?= oci://ghcr.io/nvidia/k8s-test-infra/chart/nvml-mock
+MOKKA_CHART_VERSION ?= 0.9.0
+MOKKA_NAMESPACE := mokka
+MOKKA_RELEASE := nvml-mock
+MOKKA_VALUES ?= test/e2e/config/mokka-values.yaml
+
+DRA_DRIVER_NAMESPACE := nvidia-dra-driver-gpu
+DRA_DRIVER_RELEASE := nvidia-dra-driver
+DRA_DRIVER_VALUES ?= test/e2e/config/dra-driver-values.yaml
+
+JOBSET_VERSION ?= v0.13.1
+JOBSET_MANIFESTS_URL ?= https://github.com/kubernetes-sigs/jobset/releases/download/$(JOBSET_VERSION)/manifests.yaml
+JOBSET_NAMESPACE := jobset-system
+
+KUEUE_MANAGER_CONFIG ?= test/e2e/config/kueue-manager-config.yaml
 
 .PHONY: setup-test-e2e
-setup-test-e2e: ## Set up a Kind cluster with Kueue and the ComputeDomain CRD for e2e tests
+setup-test-e2e: ## Set up a multi-node Kind cluster with Mokka, NVIDIA DRA driver, JobSet, and Kueue
 	@command -v $(KIND) >/dev/null 2>&1 || { \
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
@@ -85,30 +103,107 @@ setup-test-e2e: ## Set up a Kind cluster with Kueue and the ComputeDomain CRD fo
 		echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation."; \
 		$(KIND) export kubeconfig --name "$(KIND_CLUSTER)"; \
 	else \
-		echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-		$(KIND) create cluster --name "$(KIND_CLUSTER)"; \
+		echo "Creating multi-node Kind cluster '$(KIND_CLUSTER)'..."; \
+		$(KIND) create cluster --name "$(KIND_CLUSTER)" --image "$(KIND_NODE_IMAGE)" --config "$(KIND_CONFIG)"; \
 	fi
+	$(MAKE) install-mokka
+	$(MAKE) install-dra-driver
+	$(MAKE) install-jobset
 	$(MAKE) install-kueue
-	$(MAKE) install-compute-domain-crd
+
+.PHONY: install-mokka
+install-mokka: helm ## Install Mokka (nvml-mock) on simulated GPU workers and wait for IMEX staging
+	"$(HELM)" upgrade --install "$(MOKKA_RELEASE)" "$(MOKKA_CHART)" \
+		--version "$(MOKKA_CHART_VERSION)" \
+		--namespace "$(MOKKA_NAMESPACE)" \
+		--create-namespace \
+		-f "$(MOKKA_VALUES)" \
+		--wait --timeout 10m
+	"$(KUBECTL)" -n "$(MOKKA_NAMESPACE)" rollout status "daemonset/$(MOKKA_RELEASE)" --timeout=10m
+	@# Mokka's /readyz fails open while the IMEX archive downloads asynchronously, and
+	@# the node agent publishes nvidia-imex.real last as its staging sentinel. Wait for
+	@# it before installing dra-driver-nvidia-gpu, whose kubelet plugin checks IMEX only at startup.
+	@echo "Waiting for Mokka node agents to stage IMEX binaries..."
+	@deadline=$$(( $$(date +%s) + 180 )); \
+	while true; do \
+		pods=$$("$(KUBECTL)" -n "$(MOKKA_NAMESPACE)" get pods -l app.kubernetes.io/name=nvml-mock -o name 2>/dev/null || true); \
+		ready=true; \
+		if [ -z "$$pods" ]; then ready=false; fi; \
+		for pod in $$pods; do \
+			if ! "$(KUBECTL)" -n "$(MOKKA_NAMESPACE)" exec "$$pod" -c node-agent -- \
+				test -f /var/lib/nvml-mock/driver/usr/bin/nvidia-imex.real >/dev/null 2>&1; then \
+				ready=false; \
+				break; \
+			fi; \
+		done; \
+		if [ "$$ready" = "true" ]; then \
+			echo "Mokka IMEX staging complete on all workers."; \
+			break; \
+		fi; \
+		if [ "$$(date +%s)" -ge "$$deadline" ]; then \
+			echo "Timed out waiting for Mokka IMEX staging:" >&2; \
+			"$(KUBECTL)" -n "$(MOKKA_NAMESPACE)" logs -l app.kubernetes.io/name=nvml-mock -c node-agent --tail=50 >&2 || true; \
+			exit 1; \
+		fi; \
+		sleep 3; \
+	done
+
+.PHONY: uninstall-mokka
+uninstall-mokka: helm ## Uninstall Mokka (nvml-mock) from the current cluster
+	"$(HELM)" uninstall "$(MOKKA_RELEASE)" --namespace "$(MOKKA_NAMESPACE)" --ignore-not-found
+
+DRA_DRIVER_CHART_DIR = $(shell go mod download sigs.k8s.io/dra-driver-nvidia-gpu >/dev/null && go list -m -f '{{.Dir}}' sigs.k8s.io/dra-driver-nvidia-gpu)/deployments/helm/dra-driver-nvidia-gpu
+COMPUTE_DOMAIN_CRD_DIR = $(DRA_DRIVER_CHART_DIR)/crds
+
+.PHONY: install-dra-driver
+install-dra-driver: helm install-compute-domain-crd ## Install NVIDIA DRA driver (from go.mod) configured for Mokka
+	"$(HELM)" upgrade --install "$(DRA_DRIVER_RELEASE)" "$(DRA_DRIVER_CHART_DIR)" \
+		--namespace "$(DRA_DRIVER_NAMESPACE)" \
+		--create-namespace \
+		-f "$(DRA_DRIVER_VALUES)" \
+		--wait --timeout 10m
+	"$(KUBECTL)" -n "$(DRA_DRIVER_NAMESPACE)" rollout status deployment.apps/dra-driver-nvidia-gpu-controller --timeout=5m
+	"$(KUBECTL)" -n "$(DRA_DRIVER_NAMESPACE)" rollout status daemonset/dra-driver-nvidia-gpu-kubelet-plugin --timeout=5m
+
+.PHONY: uninstall-dra-driver
+uninstall-dra-driver: helm ## Uninstall NVIDIA DRA driver from the current cluster
+	"$(HELM)" uninstall "$(DRA_DRIVER_RELEASE)" --namespace "$(DRA_DRIVER_NAMESPACE)" --ignore-not-found
+
+.PHONY: install-jobset
+install-jobset: ## Install JobSet into the current cluster if not present
+	@if "$(KUBECTL)" get deployment jobset-controller-manager -n "$(JOBSET_NAMESPACE)" >/dev/null 2>&1; then \
+		echo "JobSet is already installed. Skipping installation."; \
+	else \
+		echo "Installing JobSet $(JOBSET_VERSION)..."; \
+		"$(KUBECTL)" apply --server-side -f "$(JOBSET_MANIFESTS_URL)"; \
+	fi
+	"$(KUBECTL)" wait --for=condition=Established crd/jobsets.jobset.x-k8s.io --timeout=1m
+	"$(KUBECTL)" rollout status deployment.apps/jobset-controller-manager \
+		--namespace "$(JOBSET_NAMESPACE)" \
+		--timeout=5m
+
+.PHONY: uninstall-jobset
+uninstall-jobset: ## Uninstall JobSet from the current cluster
+	"$(KUBECTL)" delete --ignore-not-found=true -f "$(JOBSET_MANIFESTS_URL)"
 
 .PHONY: install-kueue
-install-kueue: ## Install Kueue (version derived from go.mod) into the current cluster if not present
+install-kueue: ## Install Kueue (version derived from go.mod) with E2E manager configuration
 	@if "$(KUBECTL)" get deployment kueue-controller-manager -n "$(KUEUE_NAMESPACE)" >/dev/null 2>&1; then \
-		echo "Kueue is already installed. Skipping installation."; \
+		echo "Kueue is already installed. Skipping manifest installation."; \
 	else \
 		echo "Installing Kueue $(KUEUE_VERSION)..."; \
 		"$(KUBECTL)" apply --server-side -f "$(KUEUE_MANIFESTS_URL)"; \
 	fi
-	"$(KUBECTL)" wait deployment.apps/kueue-controller-manager \
-		--for=condition=Available \
+	"$(KUBECTL)" apply --server-side --force-conflicts -f "$(KUEUE_MANAGER_CONFIG)"
+	"$(KUBECTL)" rollout restart deployment.apps/kueue-controller-manager \
+		--namespace "$(KUEUE_NAMESPACE)"
+	"$(KUBECTL)" rollout status deployment.apps/kueue-controller-manager \
 		--namespace "$(KUEUE_NAMESPACE)" \
 		--timeout=5m
 
 .PHONY: uninstall-kueue
 uninstall-kueue: ## Uninstall Kueue (version derived from go.mod) from the current cluster
 	"$(KUBECTL)" delete --ignore-not-found=true -f "$(KUEUE_MANIFESTS_URL)"
-
-COMPUTE_DOMAIN_CRD_DIR = $(shell go mod download sigs.k8s.io/dra-driver-nvidia-gpu >/dev/null && go list -m -f '{{.Dir}}' sigs.k8s.io/dra-driver-nvidia-gpu)/deployments/helm/dra-driver-nvidia-gpu/crds
 
 .PHONY: install-compute-domain-crd
 install-compute-domain-crd: ## Install the ComputeDomain CRD (from go.mod) into the current cluster
@@ -230,6 +325,7 @@ $(LOCALBIN):
 ## Tool Binaries
 KUBECTL ?= kubectl
 KIND ?= kind
+HELM = $(LOCALBIN)/helm
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
@@ -238,6 +334,7 @@ GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.8.1
 CONTROLLER_TOOLS_VERSION ?= v0.22.0
+HELM_VERSION ?= v4.3.2
 
 #KUEUE_VERSION is the Kueue release to install for e2e tests, derived from go.mod
 KUEUE_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/kueue)'; \
@@ -261,6 +358,29 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)
 	$(call go-install-tool,$(KUSTOMIZE),sigs.k8s.io/kustomize/kustomize/v5,$(KUSTOMIZE_VERSION))
+
+.PHONY: helm
+helm: ## Download helm locally if necessary.
+	@if [ "$$("$(HELM)" version --template '{{.Version}}' 2>/dev/null)" = "$(HELM_VERSION)" ]; then exit 0; fi; \
+	echo "Downloading helm $(HELM_VERSION) locally..."; \
+	platform="$$(go env GOOS)-$$(go env GOARCH)"; \
+	case "$$platform" in \
+		linux-amd64|linux-arm64|linux-ppc64le|linux-s390x|darwin-amd64|darwin-arm64) ;; \
+		*) echo "Unsupported helm platform: $$platform" >&2; exit 1 ;; \
+	esac; \
+	tmp_dir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp_dir"' EXIT; \
+	archive="helm-$(HELM_VERSION)-$$platform.tar.gz"; \
+	curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 -o "$$tmp_dir/$$archive" "https://get.helm.sh/$$archive"; \
+	curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 -o "$$tmp_dir/$$archive.sha256sum" "https://get.helm.sh/$$archive.sha256sum"; \
+	if command -v sha256sum >/dev/null; then \
+		(cd "$$tmp_dir" && sha256sum -c "$$archive.sha256sum"); \
+	else \
+		(cd "$$tmp_dir" && shasum -a 256 -c "$$archive.sha256sum"); \
+	fi || exit 1; \
+	tar -xzf "$$tmp_dir/$$archive" -C "$$tmp_dir" "$$platform/helm"; \
+	mkdir -p "$(LOCALBIN)"; \
+	install -m 0755 "$$tmp_dir/$$platform/helm" "$(HELM)"
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.

@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -163,12 +164,49 @@ var _ = Describe("Manager", Ordered, func() {
 		}
 
 		By("Fetching Kueue controller manager logs")
-		cmd = exec.Command("kubectl", "logs", "-n", "kueue-system",
+		cmd = exec.Command("kubectl", "logs", "-n", kueueNamespace,
 			"-l", "control-plane=controller-manager", "--tail=100")
 		if kueueLogs, err := utils.Run(cmd); err == nil {
 			_, _ = fmt.Fprintf(GinkgoWriter, "Kueue controller logs:\n%s\n", kueueLogs)
 		} else {
 			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kueue controller logs: %s\n", err)
+		}
+
+		By("Fetching NVIDIA DRA driver controller logs")
+		cmd = exec.Command("kubectl", "logs", "-n", draDriverNamespace,
+			"-l", "dra-driver-nvidia-gpu-component=controller", "--tail=100")
+		if draLogs, err := utils.Run(cmd); err == nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "NVIDIA DRA controller logs:\n%s\n", draLogs)
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get NVIDIA DRA controller logs: %s\n", err)
+		}
+
+		By("Fetching NVIDIA DRA kubelet-plugin compute-domains logs")
+		cmd = exec.Command("kubectl", "logs", "-n", draDriverNamespace,
+			"-l", "dra-driver-nvidia-gpu-component=kubelet-plugin",
+			"-c", "compute-domains", "--prefix", "--tail=50")
+		if draPluginLogs, err := utils.Run(cmd); err == nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "NVIDIA DRA kubelet-plugin logs:\n%s\n", draPluginLogs)
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get NVIDIA DRA kubelet-plugin logs: %s\n", err)
+		}
+
+		By("Fetching Mokka node-agent logs")
+		cmd = exec.Command("kubectl", "logs", "-n", mokkaNamespace,
+			"-l", "app.kubernetes.io/name=nvml-mock", "-c", "node-agent", "--prefix", "--tail=50")
+		if mokkaLogs, err := utils.Run(cmd); err == nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Mokka node-agent logs:\n%s\n", mokkaLogs)
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Mokka node-agent logs: %s\n", err)
+		}
+
+		By("Fetching JobSet controller manager logs")
+		cmd = exec.Command("kubectl", "logs", "-n", jobSetNamespace,
+			"-l", "control-plane=controller-manager", "--tail=100")
+		if jobSetLogs, err := utils.Run(cmd); err == nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "JobSet controller logs:\n%s\n", jobSetLogs)
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get JobSet controller logs: %s\n", err)
 		}
 	})
 
@@ -540,7 +578,7 @@ var _ = Describe("Manager", Ordered, func() {
 				Obj()
 			Expect(k8sClient.Create(ctx, job)).To(Succeed())
 
-			By("verifying Kueue creates the Workload and our controller creates an unactivated ComputeDomain")
+			By("verifying Workload, ComputeDomain, and driver ResourceClaimTemplate creation")
 			var gotWL kueue.Workload
 			var createdCD nvv1beta1.ComputeDomain
 			Eventually(func(g Gomega) {
@@ -568,21 +606,20 @@ var _ = Describe("Manager", Ordered, func() {
 					Equal(nvv1beta1.ComputeDomainChannelAllocationModeSingle),
 				)
 				g.Expect(createdCD.Spec.Channel.ResourceClaimTemplate.Name).To(Equal(createdCD.Name))
-				g.Expect(createdCD.Annotations).NotTo(HaveKey(constants.ActivatedAnnotation))
 				g.Expect(createdCD.OwnerReferences).To(HaveLen(1))
 				g.Expect(createdCD.OwnerReferences[0].Kind).To(Equal("Workload"))
 				g.Expect(createdCD.OwnerReferences[0].Name).To(Equal(gotWL.Name))
 				g.Expect(createdCD.OwnerReferences[0].UID).To(Equal(gotWL.UID))
 				g.Expect(createdCD.OwnerReferences[0].BlockOwnerDeletion).NotTo(BeNil())
 				g.Expect(*createdCD.OwnerReferences[0].BlockOwnerDeletion).To(BeFalse())
-			}).Should(Succeed())
 
-			By("simulating the NVIDIA DRA driver creating the ResourceClaimTemplate for the ComputeDomain")
-			rct := utiltesting.MakeResourceClaimTemplate(createdCD.Name, ns.Name).
-				ComputeDomainUID(createdCD.UID).
-				WorkloadTarget().
-				Obj()
-			Expect(k8sClient.Create(ctx, rct)).To(Succeed())
+				gotRCT := &resourcev1.ResourceClaimTemplate{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotRCT)).To(Succeed())
+				g.Expect(gotRCT.Labels).To(HaveKeyWithValue(constants.DriverComputeDomainLabel, string(createdCD.UID)))
+				g.Expect(gotRCT.Labels).To(
+					HaveKeyWithValue(constants.DriverComputeDomainTargetLabel, constants.DriverComputeDomainTargetWorkload),
+				)
+			}).Should(Succeed())
 
 			By("verifying ComputeDomain activation, Workload admission, and Job PodSetUpdates propagation")
 			Eventually(func(g Gomega) {
@@ -846,14 +883,15 @@ var _ = Describe("Manager", Ordered, func() {
 				createdCD = cdList.Items[0]
 			}).Should(Succeed())
 
-			By("simulating ResourceClaimTemplate creation and waiting for ComputeDomain activation")
-			rct := utiltesting.MakeResourceClaimTemplate(createdCD.Name, ns.Name).
-				ComputeDomainUID(createdCD.UID).
-				WorkloadTarget().
-				Obj()
-			Expect(k8sClient.Create(ctx, rct)).To(Succeed())
-
+			By("waiting for driver ResourceClaimTemplate creation, ComputeDomain activation, and Workload admission")
 			Eventually(func(g Gomega) {
+				gotRCT := &resourcev1.ResourceClaimTemplate{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotRCT)).To(Succeed())
+				g.Expect(gotRCT.Labels).To(HaveKeyWithValue(constants.DriverComputeDomainLabel, string(createdCD.UID)))
+				g.Expect(gotRCT.Labels).To(
+					HaveKeyWithValue(constants.DriverComputeDomainTargetLabel, constants.DriverComputeDomainTargetWorkload),
+				)
+
 				gotCD := &nvv1beta1.ComputeDomain{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)).To(Succeed())
 				g.Expect(gotCD.Annotations).To(HaveKeyWithValue(constants.ActivatedAnnotation, Not(BeEmpty())))
