@@ -73,6 +73,29 @@ There are two certificate modes:
 
 `make run` starts the webhook server too, so a local run needs a serving certificate. Before you run it, put `tls.crt` and `tls.key` in `$TMPDIR/k8s-webhook-server/serving-certs`, or in `/tmp/k8s-webhook-server/serving-certs` if `TMPDIR` is not set.
 
+## Metrics
+
+The controller serves the metrics below on the controller-runtime metrics endpoint (`--metrics-bind-address`), next to the built-in controller-runtime metrics.
+To scrape them with the Prometheus Operator, uncomment the `[PROMETHEUS]` section in `config/default/kustomization.yaml`. It adds the ServiceMonitor from `config/prometheus`.
+
+| Metric name | Type | Description | Labels |
+| --- | --- | --- | --- |
+| `computedomain_controller_computedomains_created_total` | Counter | Attempts to create a ComputeDomain. | `result`: possible values are `success` or `error`<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
+| `computedomain_controller_computedomains_deleted_total` | Counter | Attempts to delete a ComputeDomain. | `result`: possible values are `success` or `error`<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
+| `computedomain_controller_active_computedomains` | Gauge | Managed ComputeDomains that exist and are not being deleted. | `replica_role`: one of `leader`, `follower`, or `standalone` |
+| `computedomain_controller_admission_check_wait_time_seconds` | Histogram | Time that the AdmissionCheck of a Workload with reserved quota is Pending. | `replica_role`: one of `leader`, `follower`, or `standalone` |
+| `computedomain_controller_orphans_cleaned_total` | Counter | ComputeDomains that the controller deleted because their Workload no longer exists and they had no matching OwnerReference. | `type`: the kind of orphan, only `computedomain` at this time<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
+
+The names, the `replica_role` label and the histogram buckets follow the Kueue conventions. See the [Kueue metrics reference](https://kueue.sigs.k8s.io/docs/reference/metrics/) and [Setup Prometheus](https://kueue.sigs.k8s.io/docs/tasks/manage/observability/setup_prometheus/).
+
+Alert recommendations (adjust the thresholds to your cluster):
+
+- Orphans continue to appear: `sum(rate(computedomain_controller_orphans_cleaned_total[30m])) > 0` for 1 hour.
+- Create requests fail: `sum(rate(computedomain_controller_computedomains_created_total{result="error"}[15m])) / sum(rate(computedomain_controller_computedomains_created_total[15m])) > 0.1`. Use the same query with `computedomain_controller_computedomains_deleted_total` for delete requests.
+- The admission check is slow: `histogram_quantile(0.95, sum by (le) (rate(computedomain_controller_admission_check_wait_time_seconds_bucket[30m]))) > 80`.
+
+The controller records these Events on the Workload (or on the ComputeDomain for `ComputeDomainTeardownTimeout` when the Workload is gone): `ComputeDomainCreated`, `ComputeDomainDeleted`, `ComputeDomainCreateFailed`, `ComputeDomainDeleteFailed`, `ComputeDomainTeardownTimeout`, `DuplicateAdmissionChecks`, `ClaimTemplateNotReady`.
+
 ## Deployment
 
 By default, `config/default` deploys the controller into the dedicated `kueue-compute-domain-system` namespace with `restricted` Pod Security Standards (`enforce`, `audit`, `warn`).

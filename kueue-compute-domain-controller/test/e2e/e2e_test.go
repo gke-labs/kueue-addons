@@ -73,6 +73,9 @@ const (
 )
 
 var _ = Describe("Manager", Ordered, func() {
+	// metricsToken is the service account token that the specs use to read the metrics endpoint.
+	var metricsToken string
+
 	// Before running the tests, install CRDs and deploy the controller into its
 	// dedicated PSS-restricted namespace from config/default.
 	BeforeAll(func(ctx SpecContext) {
@@ -92,6 +95,65 @@ var _ = Describe("Manager", Ordered, func() {
 		Expect(ns.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/enforce", "restricted"))
 		Expect(ns.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/audit", "restricted"))
 		Expect(ns.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/warn", "restricted"))
+
+		By("creating a ClusterRoleBinding for the service account to allow access to metrics")
+		cmd = exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
+			"--clusterrole=kueue-compute-domain-metrics-reader",
+			fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
+		)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
+		DeferCleanup(func() {
+			Expect(utils.KubectlDelete("clusterrolebinding", metricsRoleBindingName)).To(Succeed())
+		})
+
+		By("getting the service account token")
+		metricsToken = serviceAccountToken(ctx)
+		Expect(metricsToken).NotTo(BeEmpty())
+
+		By("creating the curl-metrics pod to access the metrics endpoint")
+		cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
+			"--namespace", namespace,
+			"--image=curlimages/curl:latest",
+			"--overrides",
+			fmt.Sprintf(`{
+				"spec": {
+					"terminationGracePeriodSeconds": 1,
+					"containers": [{
+						"name": "curl",
+						"image": "curlimages/curl:latest",
+						"command": ["sleep", "3600"],
+						"securityContext": {
+							"readOnlyRootFilesystem": true,
+							"allowPrivilegeEscalation": false,
+							"capabilities": {
+								"drop": ["ALL"]
+							},
+							"runAsNonRoot": true,
+							"runAsUser": 1000,
+							"seccompProfile": {
+								"type": "RuntimeDefault"
+							}
+						}
+					}],
+					"serviceAccountName": "%s"
+				}
+			}`, serviceAccountName))
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
+		DeferCleanup(func() {
+			Expect(utils.KubectlDelete("pod", "curl-metrics", "-n", namespace)).To(Succeed())
+		})
+
+		By("waiting for the curl-metrics pod to run")
+		Eventually(func(g Gomega) {
+			cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
+				"-o", "jsonpath={.status.phase}",
+				"-n", namespace)
+			output, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(output).To(Equal("Running"), "curl pod in wrong status")
+		}, 5*time.Minute, time.Second).Should(Succeed())
 	})
 
 	// After all tests have been executed, clean up by undeploying the controller, uninstalling CRDs,
@@ -154,14 +216,6 @@ var _ = Describe("Manager", Ordered, func() {
 			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
 		}
 
-		By("Fetching curl-metrics logs")
-		cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-		if metricsOutput, err := utils.Run(cmd); err == nil {
-			_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n %s", metricsOutput)
-		} else {
-			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get curl-metrics logs: %s", err)
-		}
-
 		By("Fetching Kueue controller manager logs")
 		cmd = exec.Command("kubectl", "logs", "-n", "kueue-system",
 			"-l", "control-plane=controller-manager", "--tail=100")
@@ -188,25 +242,10 @@ var _ = Describe("Manager", Ordered, func() {
 		})
 
 		It("should ensure the metrics endpoint is serving metrics", func(ctx SpecContext) {
-			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
-			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
-				"--clusterrole=kueue-compute-domain-metrics-reader",
-				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
-			)
-			_, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
-			DeferCleanup(func() {
-				Expect(utils.KubectlDelete("clusterrolebinding", metricsRoleBindingName)).To(Succeed())
-			})
-
 			By("validating that the metrics service is available")
-			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace)
-			_, err = utils.Run(cmd)
+			cmd := exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace)
+			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
-
-			By("getting the service account token")
-			token := serviceAccountToken(ctx)
-			Expect(token).NotTo(BeEmpty())
 
 			var podName string
 			By("ensuring the controller pod is ready")
@@ -230,65 +269,11 @@ var _ = Describe("Manager", Ordered, func() {
 
 			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
 
-			By("creating the curl-metrics pod to access the metrics endpoint")
-			curlCmd := fmt.Sprintf(
-				"for i in $(seq 1 30); do "+
-					"curl -f -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics "+
-					"&& exit 0 || sleep 2; done; exit 1",
-				token,
-				metricsServiceName,
-				namespace,
-			)
-			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
-				"--namespace", namespace,
-				"--image=curlimages/curl:latest",
-				"--overrides",
-				fmt.Sprintf(`{
-					"spec": {
-						"containers": [{
-							"name": "curl",
-							"image": "curlimages/curl:latest",
-							"command": ["/bin/sh", "-c"],
-							"args": [%q],
-							"securityContext": {
-								"readOnlyRootFilesystem": true,
-								"allowPrivilegeEscalation": false,
-								"capabilities": {
-									"drop": ["ALL"]
-								},
-								"runAsNonRoot": true,
-								"runAsUser": 1000,
-								"seccompProfile": {
-									"type": "RuntimeDefault"
-								}
-							}
-						}],
-						"serviceAccountName": "%s"
-					}
-				}`, curlCmd, serviceAccountName))
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
-			DeferCleanup(func() {
-				Expect(utils.KubectlDelete("pod", "curl-metrics", "-n", namespace)).To(Succeed())
-			})
-
-			By("waiting for the curl-metrics pod to complete.")
-			verifyCurlUp := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
-					"-o", "jsonpath={.status.phase}",
-					"-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Succeeded"), "curl pod in wrong status")
-			}
-			Eventually(verifyCurlUp, 5*time.Minute).Should(Succeed())
-
-			By("getting the metrics by checking curl-metrics logs")
+			By("getting the metrics from the metrics endpoint")
 			verifyMetricsAvailable := func(g Gomega) {
-				metricsOutput, err := getMetricsOutput()
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-				g.Expect(metricsOutput).NotTo(BeEmpty())
-				g.Expect(metricsOutput).To(ContainSubstring("< HTTP/1.1 200 OK"))
+				metricsOutput, err := scrapeMetrics(metricsToken)
+				g.Expect(err).NotTo(HaveOccurred(), "Failed to scrape the metrics endpoint")
+				g.Expect(metricsOutput).To(ContainSubstring("computedomain_controller_active_computedomains"))
 			}
 			Eventually(verifyMetricsAvailable, 2*time.Minute).Should(Succeed())
 		})
@@ -648,6 +633,56 @@ var _ = Describe("Manager", Ordered, func() {
 					g.Expect(pod.Spec.Containers[1].Name).To(Equal("sidecar"))
 					g.Expect(pod.Spec.Containers[1].Resources.Claims).To(BeEmpty())
 				}
+			}).Should(Succeed())
+
+			By("verifying that the metrics endpoint reports the ComputeDomain of the Job as active")
+			Eventually(func(g Gomega) {
+				metricsOutput, err := scrapeMetrics(metricsToken)
+				g.Expect(err).NotTo(HaveOccurred(), "Failed to scrape the metrics endpoint")
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_active_computedomains\{replica_role="leader"\} [1-9]\d*$`,
+				))
+			}).Should(Succeed())
+		})
+
+		// The manager runs with --leader-elect, so its one replica reports replica_role="leader".
+		It("should report the ComputeDomain metrics after a Job was admitted", func(ctx SpecContext) {
+			By("creating a managed ComputeDomain whose Workload does not exist")
+			ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-orphan-"}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+			})
+			orphanCD := utiltesting.MakeComputeDomain("orphan-e2e", ns.Name).
+				WorkloadUID("workload-that-does-not-exist").
+				Obj()
+			Expect(k8sClient.Create(ctx, orphanCD)).To(Succeed())
+
+			By("verifying that the controller deletes the orphan ComputeDomain")
+			utils.ExpectObjectToBeDeleted(ctx, k8sClient, orphanCD, false)
+
+			By("verifying the ComputeDomain metrics")
+			Eventually(func(g Gomega) {
+				metricsOutput, err := scrapeMetrics(metricsToken)
+				g.Expect(err).NotTo(HaveOccurred(), "Failed to scrape the metrics endpoint")
+				// The previous spec admitted a Job with one ComputeDomain.
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_computedomains_created_total\{replica_role="leader",result="success"\} [1-9]\d*$`,
+				))
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_admission_check_wait_time_seconds_count\{replica_role="leader"\} [1-9]\d*$`,
+				))
+				// The controller deleted the orphan ComputeDomain.
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_computedomains_deleted_total\{replica_role="leader",result="success"\} [1-9]\d*$`,
+				))
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_orphans_cleaned_total\{replica_role="leader",type="computedomain"\} [1-9]\d*$`,
+				))
+				// The namespace of the Job and the orphan are deleted, so no managed ComputeDomain is left.
+				g.Expect(metricsOutput).To(MatchRegexp(
+					`(?m)^computedomain_controller_active_computedomains\{replica_role="leader"\} 0$`,
+				))
 			}).Should(Succeed())
 		})
 
@@ -1053,9 +1088,12 @@ func serviceAccountToken(ctx context.Context) string {
 	return token
 }
 
-// getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
-func getMetricsOutput() (string, error) {
-	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
+// scrapeMetrics reads the metrics endpoint from the curl-metrics Pod with token and returns the response.
+// Callers poll it from Eventually, so curl has a time limit and fails on an HTTP error status.
+func scrapeMetrics(token string) (string, error) {
+	cmd := exec.Command("kubectl", "exec", "curl-metrics", "-n", namespace, "--",
+		"curl", "-sS", "--fail", "--connect-timeout", "5", "--max-time", "15", "-k",
+		"-H", "Authorization: Bearer "+token,
+		fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/metrics", metricsServiceName, namespace))
 	return utils.Run(cmd)
 }

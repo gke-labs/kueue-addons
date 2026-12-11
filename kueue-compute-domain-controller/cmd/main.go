@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -37,11 +38,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/cert"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/config"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	webhookv1 "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/webhook/v1"
 	// +kubebuilder:scaffold:imports
 )
@@ -239,6 +242,10 @@ func main() {
 		}
 	}
 
+	roleTracker := setupRoleTracker(ctx, mgr, enableLeaderElection)
+	metrics.Register()
+	metrics.RegisterActiveCollector(mgr.GetCache(), roleTracker)
+
 	if err := controller.SetupIndexers(ctx, mgr.GetFieldIndexer()); err != nil {
 		setupLog.Error(err, "Failed to set up field indexers")
 		os.Exit(1)
@@ -252,6 +259,7 @@ func main() {
 		mgr.GetAPIReader(),
 		mgr.GetEventRecorder(constants.ControllerName),
 		cfg.ManagedResources,
+		controller.WithRoleTracker(roleTracker),
 	).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "Workload")
 		os.Exit(1)
@@ -260,6 +268,7 @@ func main() {
 		mgr.GetClient(),
 		mgr.GetEventRecorder(constants.ControllerName),
 		controller.WithTeardownTimeout(cfg.TeardownTimeout),
+		controller.CleanupReconcilerWithRoleTracker(roleTracker),
 	).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "Cleanup")
 		os.Exit(1)
@@ -288,4 +297,17 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// setupRoleTracker returns a RoleTracker that follows the leader election of mgr.
+// Without leader election it returns nil, which means the standalone role.
+func setupRoleTracker(ctx context.Context, mgr ctrl.Manager, leaderElection bool) *roletracker.RoleTracker {
+	if leaderElection {
+		tracker := roletracker.NewRoleTracker(mgr.Elected())
+		go tracker.Start(ctx, setupLog)
+		setupLog.V(1).Info("RoleTracker: leader election enabled")
+		return tracker
+	}
+	setupLog.V(1).Info("RoleTracker: running in standalone mode")
+	return nil
 }

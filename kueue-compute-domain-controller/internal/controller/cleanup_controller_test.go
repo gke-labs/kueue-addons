@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,8 +43,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
 
@@ -387,6 +390,9 @@ func TestCleanupReconciler(t *testing.T) {
 	wantTimeoutEvent := "Warning " + eventReasonTeardownTimeout +
 		" Deleted stale ComputeDomain " + testCleanupCDName +
 		" after teardown timeout " + teardownTimeout.String() + " with active Pods"
+	wantDeletedEvent := "Normal " + eventReasonComputeDomainDeleted + " Deleted ComputeDomain " + testCleanupCDName
+	wantDeleteFailedEvent := "Warning " + eventReasonComputeDomainDeleteFailed +
+		" Failed to delete ComputeDomain " + testCleanupCDName + ": " + errDeleteFailed.Error()
 
 	managedAC := utiltesting.MakeAdmissionCheck(string(testCleanupCheckName)).
 		ControllerName(constants.ControllerName)
@@ -437,6 +443,7 @@ func TestCleanupReconciler(t *testing.T) {
 		wantAnnotations       map[string]string
 		wantTeardownStartedAt string
 		wantEvents            []string
+		wantCounters          computeDomainCounters
 	}{
 		"missing ComputeDomain returns without error": {
 			timeout:     teardownTimeout,
@@ -481,8 +488,10 @@ func TestCleanupReconciler(t *testing.T) {
 				baseWL.Clone().Obj(),
 				baseCD.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			wantDeleted: true,
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantEvents:   []string{wantDeletedEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"Workload with only foreign AdmissionChecks deletes ComputeDomain": {
 			objects: []client.Object{
@@ -492,8 +501,10 @@ func TestCleanupReconciler(t *testing.T) {
 				).Obj(),
 				baseCD.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			wantDeleted: true,
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantEvents:   []string{wantDeletedEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"Workload with two owned checks keeps ComputeDomain when Ready check names it": {
 			objects: []client.Object{
@@ -524,8 +535,10 @@ func TestCleanupReconciler(t *testing.T) {
 				).Obj(),
 				baseCD.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			wantDeleted: true,
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantEvents:   []string{wantDeletedEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"Pending check with ComputeDomain activated for current Workload resourceVersion is kept": {
 			objects: []client.Object{
@@ -547,8 +560,10 @@ func TestCleanupReconciler(t *testing.T) {
 					Obj(),
 				baseCD.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			wantDeleted: true,
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantEvents:   []string{wantDeletedEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"non-stale ComputeDomain with teardown-started-at clears annotation and keeps other annotations": {
 			objects: []client.Object{
@@ -618,13 +633,26 @@ func TestCleanupReconciler(t *testing.T) {
 			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano),
 		},
-		"stale ComputeDomain with zero timeout deletes immediately even with active Pod": {
+		"stale orphan ComputeDomain with zero timeout deletes immediately even with active Pod": {
 			objects: []client.Object{
 				baseCD.Clone().Obj(),
 				runningPod.Clone().Obj(),
 			},
-			timeout:     0,
-			wantDeleted: true,
+			timeout:      0,
+			wantDeleted:  true,
+			wantCounters: computeDomainCounters{DeletedSuccess: 1, OrphansCleaned: 1},
+		},
+		"stale ComputeDomain of existing Workload with zero timeout deletes immediately and is not an orphan": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().EvictedAt(now).Obj(),
+				baseCD.Clone().Obj(),
+				runningPod.Clone().Obj(),
+			},
+			timeout:      0,
+			wantDeleted:  true,
+			wantEvents:   []string{wantDeletedEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"stale ComputeDomain with only succeeded Pod deletes immediately": {
 			objects: []client.Object{
@@ -633,8 +661,10 @@ func TestCleanupReconciler(t *testing.T) {
 				baseCD.Clone().Obj(),
 				succeededPod.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			wantDeleted: true,
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantEvents:   []string{wantDeletedEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"stale ComputeDomain with active Pod records teardown start and requeues": {
 			objects: []client.Object{
@@ -696,7 +726,7 @@ func TestCleanupReconciler(t *testing.T) {
 			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Format(time.RFC3339Nano),
 		},
-		"stale ComputeDomain after teardown timeout emits event and deletes": {
+		"stale ComputeDomain after teardown timeout deletes and emits only the timeout event": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
 				baseWL.Clone().EvictedAt(now).Obj(),
@@ -706,9 +736,10 @@ func TestCleanupReconciler(t *testing.T) {
 				).Obj(),
 				runningPod.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			wantDeleted: true,
-			wantEvents:  []string{wantTimeoutEvent},
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantEvents:   []string{wantTimeoutEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
 		"stale ComputeDomain after teardown timeout with nil recorder deletes without panicking": {
 			objects: []client.Object{
@@ -720,11 +751,12 @@ func TestCleanupReconciler(t *testing.T) {
 				).Obj(),
 				runningPod.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			nilRecorder: true,
-			wantDeleted: true,
+			timeout:      teardownTimeout,
+			nilRecorder:  true,
+			wantDeleted:  true,
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
-		"delete error after teardown timeout returns error and emits no event": {
+		"delete error after teardown timeout returns error and emits only the failure event": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
 				baseWL.Clone().EvictedAt(now).Obj(),
@@ -738,8 +770,20 @@ func TestCleanupReconciler(t *testing.T) {
 			deleteErr:             errDeleteFailed,
 			wantErr:               errDeleteFailed,
 			wantTeardownStartedAt: now.Add(-teardownTimeout).Format(time.RFC3339Nano),
+			wantEvents:            []string{wantDeleteFailedEvent},
+			wantCounters:          computeDomainCounters{DeletedError: 1},
 		},
-		"NotFound on delete after teardown timeout emits no event": {
+		"UID precondition conflict on delete returns error without count or event": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().FinishedAt(now).Obj(),
+				baseCD.Clone().Obj(),
+			},
+			timeout:   teardownTimeout,
+			deleteErr: errCDConflict,
+			wantErr:   errCDConflict,
+		},
+		"NotFound on delete after teardown timeout emits no event and counts nothing": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
 				baseWL.Clone().EvictedAt(now).Obj(),
@@ -761,9 +805,44 @@ func TestCleanupReconciler(t *testing.T) {
 				).Obj(),
 				runningPod.Clone().Obj(),
 			},
-			timeout:     teardownTimeout,
-			wantDeleted: true,
-			wantEvents:  []string{wantTimeoutEvent},
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantEvents:   []string{wantTimeoutEvent},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1, OrphansCleaned: 1},
+		},
+		"stale orphan ComputeDomain without Pods deletes immediately without event": {
+			objects: []client.Object{
+				baseCD.Clone().Obj(),
+			},
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantCounters: computeDomainCounters{DeletedSuccess: 1, OrphansCleaned: 1},
+		},
+		"missing Workload with matching OwnerReference deletes ComputeDomain without counting an orphan": {
+			objects: []client.Object{
+				baseCD.Clone().OwnerWorkload(baseWL.Clone().Obj()).Obj(),
+			},
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
+		},
+		"missing Workload with non-matching OwnerReference UID deletes ComputeDomain and counts an orphan": {
+			objects: []client.Object{
+				baseCD.Clone().
+					OwnerWorkload(utiltesting.MakeWorkload("other-wl", testCleanupNS).UID("other-uid").Obj()).
+					WorkloadUID(testWLUID).
+					Obj(),
+			},
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantCounters: computeDomainCounters{DeletedSuccess: 1, OrphansCleaned: 1},
+		},
+		"NotFound on delete of orphan ComputeDomain counts nothing": {
+			objects: []client.Object{
+				baseCD.Clone().Obj(),
+			},
+			timeout:   teardownTimeout,
+			deleteErr: errCDNotFound,
 		},
 		"NotFound on patch returns without requeue": {
 			objects: []client.Object{
@@ -788,13 +867,14 @@ func TestCleanupReconciler(t *testing.T) {
 			wantPatchCalls: 1,
 			wantPatchHasRV: true,
 		},
-		"transient delete error is returned": {
+		"transient delete error of orphan ComputeDomain is returned without event or orphan count": {
 			objects: []client.Object{
 				baseCD.Clone().Obj(),
 			},
-			timeout:   teardownTimeout,
-			deleteErr: errDeleteFailed,
-			wantErr:   errDeleteFailed,
+			timeout:      teardownTimeout,
+			deleteErr:    errDeleteFailed,
+			wantErr:      errDeleteFailed,
+			wantCounters: computeDomainCounters{DeletedError: 1},
 		},
 	}
 
@@ -904,8 +984,13 @@ func TestCleanupReconciler(t *testing.T) {
 				fakeClient,
 				reconcilerEvents,
 				WithTeardownTimeout(tc.timeout),
+				// A role that is not the default shows that the role tracker reaches the metrics.
+				CleanupReconcilerWithRoleTracker(roletracker.NewFakeRoleTracker(roletracker.RoleLeader)),
 			)
 			reconciler.clock = clocktesting.NewFakePassiveClock(now)
+			metrics.ComputeDomainsCreatedTotal.Reset()
+			metrics.ComputeDomainsDeletedTotal.Reset()
+			metrics.OrphansCleanedTotal.Reset()
 
 			gotResult, gotErr := reconciler.Reconcile(t.Context(), ctrl.Request{
 				Name:      testCleanupCDName,
@@ -959,6 +1044,19 @@ func TestCleanupReconciler(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantEvents, gotEvents, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("unexpected recorded events (-want,+got):\n%s", diff)
+			}
+			created := metrics.ComputeDomainsCreatedTotal
+			deleted := metrics.ComputeDomainsDeletedTotal
+			orphans := metrics.OrphansCleanedTotal
+			gotCounters := computeDomainCounters{
+				CreatedSuccess: testutil.ToFloat64(created.WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleLeader)),
+				CreatedError:   testutil.ToFloat64(created.WithLabelValues(string(metrics.ResultError), roletracker.RoleLeader)),
+				DeletedSuccess: testutil.ToFloat64(deleted.WithLabelValues(string(metrics.ResultSuccess), roletracker.RoleLeader)),
+				DeletedError:   testutil.ToFloat64(deleted.WithLabelValues(string(metrics.ResultError), roletracker.RoleLeader)),
+				OrphansCleaned: testutil.ToFloat64(orphans.WithLabelValues(string(metrics.OrphanTypeComputeDomain), roletracker.RoleLeader)),
+			}
+			if diff := cmp.Diff(tc.wantCounters, gotCounters); diff != "" {
+				t.Errorf("unexpected ComputeDomain lifecycle counters (-want,+got):\n%s", diff)
 			}
 		})
 	}
