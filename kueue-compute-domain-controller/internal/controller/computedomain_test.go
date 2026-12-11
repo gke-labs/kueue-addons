@@ -141,7 +141,7 @@ func TestListComputeDomainsByWorkloadUID(t *testing.T) {
 	}
 }
 
-func TestListComputeDomainsByWorkloadUIDUncached(t *testing.T) {
+func TestListComputeDomainsByWorkloadUIDLabel(t *testing.T) {
 	const (
 		nsA    = "ns-a"
 		nsB    = "ns-b"
@@ -213,9 +213,9 @@ func TestListComputeDomainsByWorkloadUIDUncached(t *testing.T) {
 				}).
 				Build()
 
-			gotCDs, gotErr := listComputeDomainsByWorkloadUIDUncached(t.Context(), fakeReader, tc.namespace, tc.uid)
+			gotCDs, gotErr := listComputeDomainsByWorkloadUIDLabel(t.Context(), fakeReader, tc.namespace, tc.uid)
 			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
-				t.Fatalf("unexpected listComputeDomainsByWorkloadUIDUncached() error (-want,+got):\n%s", diff)
+				t.Fatalf("unexpected listComputeDomainsByWorkloadUIDLabel() error (-want,+got):\n%s", diff)
 			}
 			gotNames := make([]string, 0, len(gotCDs))
 			for i := range gotCDs {

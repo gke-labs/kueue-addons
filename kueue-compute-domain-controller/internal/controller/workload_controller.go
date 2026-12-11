@@ -250,15 +250,15 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	// Re-check via an uncached label-selected List before creating: the cached list above can
-	// miss this reconciler's own recent Create, which would otherwise create a second ComputeDomain.
-	// The Create watch event triggers the next reconcile; claimTemplateTimeout serves as a fallback.
-	uncachedCDs, err := listComputeDomainsByWorkloadUIDUncached(ctx, r.apiReader, wl.Namespace, wl.UID)
+	// The cache can miss a ComputeDomain that this reconciler just created.
+	// This direct API read prevents a duplicate.
+	uncachedCDs, err := listComputeDomainsByWorkloadUIDLabel(ctx, r.apiReader, wl.Namespace, wl.UID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if len(uncachedCDs) > 0 {
 		log.V(3).Info("ComputeDomain already exists in API server before cache sync, deferring creation", "computeDomain", uncachedCDs[0].Name)
+		// The watch event triggers the next reconcile. claimTemplateTimeout is a fallback.
 		return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 	}
 

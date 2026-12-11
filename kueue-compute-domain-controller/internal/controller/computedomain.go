@@ -105,9 +105,9 @@ func listComputeDomainsByWorkloadUID(
 	return cdList.Items, nil
 }
 
-// listComputeDomainsByWorkloadUIDUncached lists all ComputeDomains in namespace matching uid
-// using an uncached reader with a label selector (no field index).
-func listComputeDomainsByWorkloadUIDUncached(
+// listComputeDomainsByWorkloadUIDLabel returns all ComputeDomains in namespace matching uid
+// via a label selector (no field index required, so it works with an uncached API reader).
+func listComputeDomainsByWorkloadUIDLabel(
 	ctx context.Context,
 	reader client.Reader,
 	namespace string,
@@ -120,7 +120,7 @@ func listComputeDomainsByWorkloadUIDUncached(
 		client.InNamespace(namespace),
 		client.MatchingLabels{constants.WorkloadUIDLabel: string(uid)},
 	); err != nil {
-		return nil, fmt.Errorf("listing ComputeDomains for Workload from API server: %w", err)
+		return nil, fmt.Errorf("listing ComputeDomains for Workload by label: %w", err)
 	}
 	return cdList.Items, nil
 }

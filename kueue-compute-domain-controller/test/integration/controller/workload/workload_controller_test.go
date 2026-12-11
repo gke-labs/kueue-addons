@@ -389,13 +389,14 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		cdWatch, err := watchClient.Watch(ctx, &nvv1beta1.ComputeDomainList{}, client.InNamespace(ns.Name))
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		ginkgo.DeferCleanup(cdWatch.Stop)
 
 		var (
 			mu         sync.Mutex
 			createdCDs []string
+			watchDone  = make(chan struct{})
 		)
 		go func() {
+			defer close(watchDone)
 			defer ginkgo.GinkgoRecover()
 			for ev := range cdWatch.ResultChan() {
 				if ev.Type != watch.Added {
@@ -408,6 +409,10 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 				}
 			}
 		}()
+		ginkgo.DeferCleanup(func() {
+			cdWatch.Stop()
+			<-watchDone
+		})
 
 		wl := utiltesting.MakeWorkload("collision-wl", ns.Name).
 			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
