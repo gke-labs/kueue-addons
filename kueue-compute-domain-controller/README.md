@@ -18,7 +18,7 @@ When a Kueue `ClusterQueue` attaches an `AdmissionCheck` handled by `kueue-addon
   - Dynamic Resource Allocation (`resource.k8s.io/v1` `ResourceClaimTemplate`)
   - [Kueue](https://github.com/kubernetes-sigs/kueue) (`v1beta2` CRDs and controller)
   - NVIDIA DRA GPU driver `ComputeDomain` CRD (`computedomains.resource.nvidia.com`)
-- Docker (or compatible `CONTAINER_TOOL`) and [Kind](https://kind.sigs.k8s.io/) (for container builds and E2E tests)
+- Docker (or compatible `CONTAINER_TOOL`) and [Kind](https://kind.sigs.k8s.io/) `v0.33+` (for container builds and E2E tests using the default Kubernetes `v1.37.0` node image; `make helm` downloads Helm locally automatically)
 
 ## Configuration
 
@@ -126,8 +126,10 @@ make undeploy
 make lint-config && make lint   # Run golangci-lint configuration and code checks
 make test                       # Run unit tests (generates cover.out)
 make test-integration           # Run envtest integration suites (cleanup, combined, workload, webhook)
-make test-e2e                   # Create Kind cluster, install Kueue + ComputeDomain CRD, run E2E, and tear down
+make test-e2e                   # Provision Kind + Mokka + DRA + JobSet + Kueue, run E2E, and tear down
 ```
+
+`make setup-test-e2e` creates a 5-node Kind cluster (`v1.37.0`: 1 control-plane + 4 simulated GB200 workers in 2 NVLink cliques x 2 nodes) using the manifests in `test/e2e/config/`, installs [Mokka](https://github.com/NVIDIA/k8s-test-infra) (`nvml-mock`), the NVIDIA DRA GPU driver chart from `go.mod`, JobSet, and Kueue (with `KueueDRADeviceFeasibility` enabled via `test/e2e/config/kueue-manager-config.yaml`). Run `make cleanup-test-e2e` to tear down a cluster created manually with `make setup-test-e2e`.
 
 ## Contributing
 

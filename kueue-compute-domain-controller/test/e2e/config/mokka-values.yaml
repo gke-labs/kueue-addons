@@ -1,0 +1,43 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Mokka (nvml-mock) Helm values for two simulated GB200 racks (4 GPUs/worker).
+# Matches the worker names and nodeSelector label in test/e2e/config/kind-config.yaml.
+image:
+  # Pin ghcr.io/nvidia/nvml-mock:0.9.0 multi-arch manifest list digest.
+  digest: "sha256:48e64df809f095374c6d4d7313a767a8408bc028335b7597376336f0ff4bd9c0"
+
+gpu:
+  profile: gb200
+
+nodeSelector:
+  mokka.nvidia.com/type: sgpu
+
+topology:
+  enabled: true
+  domains:
+    - name: rack-1
+      uuid: "00000000-0000-0000-0000-0000000000a1"
+      cliques:
+        - id: 0
+          nodes:
+            - worker-0
+            - worker-1
+    - name: rack-2
+      uuid: "00000000-0000-0000-0000-0000000000b2"
+      cliques:
+        - id: 0
+          nodes:
+            - worker-2
+            - worker-3
