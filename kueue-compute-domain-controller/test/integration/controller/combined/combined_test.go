@@ -291,14 +291,11 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("creating a Running labeled Pod for cd1 and waiting for the manager cache to sync")
-		pod := &corev1.Pod{
-			Name:      "worker-handoff",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cd1.Name},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: combinedContainerName, Image: combinedPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-handoff", ns.Name).
+			Label(constants.PodComputeDomainLabel, cd1.Name).
+			Container(combinedContainerName).
+			Image(combinedPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())

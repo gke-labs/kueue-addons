@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 
@@ -261,9 +260,7 @@ func (r *CleanupReconciler) findManagedAdmissionCheck(
 	var matched *kueue.AdmissionCheckState
 	for _, owned := range ownedChecks {
 		state := &owned.state
-		if state.State == kueue.CheckStateReady && slices.ContainsFunc(state.PodSetUpdates, func(psu kueue.PodSetUpdate) bool {
-			return psu.Labels[constants.PodComputeDomainLabel] == cdName
-		}) {
+		if isReadyCheckForComputeDomain(state, cdName) {
 			return state, nil
 		}
 		if matched == nil {
@@ -271,6 +268,12 @@ func (r *CleanupReconciler) findManagedAdmissionCheck(
 		}
 	}
 	return matched, nil
+}
+
+func isReadyCheckForComputeDomain(check *kueue.AdmissionCheckState, cdName string) bool {
+	return check.State == kueue.CheckStateReady && slices.ContainsFunc(check.PodSetUpdates, func(psu kueue.PodSetUpdate) bool {
+		return psu.Labels[constants.PodComputeDomainLabel] == cdName
+	})
 }
 
 // recordTeardownStart writes now as an RFC3339Nano UTC timestamp in TeardownStartedAtAnnotation on cd
@@ -397,11 +400,7 @@ func (r *CleanupReconciler) mapAdmissionCheckToComputeDomains(
 // If any rule matches, isComputeDomainStale returns true.
 func isComputeDomainStale(cd *nvv1beta1.ComputeDomain, wl *kueue.Workload, check *kueue.AdmissionCheckState) bool {
 	// The Workload is missing, in deletion, finished, evicted, or has no quota reservation.
-	if wl == nil ||
-		!wl.DeletionTimestamp.IsZero() ||
-		apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadFinished) ||
-		apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) ||
-		!apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) {
+	if wl == nil || !isEligibleWorkload(wl) {
 		return true
 	}
 
@@ -412,9 +411,7 @@ func isComputeDomainStale(cd *nvv1beta1.ComputeDomain, wl *kueue.Workload, check
 
 	// The AdmissionCheck is Ready, and its PodSetUpdates do not name cd.
 	if check.State == kueue.CheckStateReady {
-		return !slices.ContainsFunc(check.PodSetUpdates, func(psu kueue.PodSetUpdate) bool {
-			return psu.Labels[constants.PodComputeDomainLabel] == cd.Name
-		})
+		return !isReadyCheckForComputeDomain(check, cd.Name)
 	}
 
 	// The AdmissionCheck is not Ready. An activated cd is stale unless it was
@@ -483,8 +480,12 @@ func cleanupComputeDomainPredicate() predicate.TypedPredicate[*nvv1beta1.Compute
 			if e.ObjectOld.ResourceVersion == e.ObjectNew.ResourceVersion {
 				return true
 			}
-			return !maps.Equal(e.ObjectOld.Labels, e.ObjectNew.Labels) ||
-				!maps.Equal(e.ObjectOld.Annotations, e.ObjectNew.Annotations)
+			oldTS := e.ObjectOld.Annotations[constants.TeardownStartedAtAnnotation]
+			newTS := e.ObjectNew.Annotations[constants.TeardownStartedAtAnnotation]
+			teardownChanged := oldTS != newTS && !isValidInitialTeardownTimestamp(oldTS, newTS)
+			return e.ObjectOld.Labels[constants.WorkloadUIDLabel] != e.ObjectNew.Labels[constants.WorkloadUIDLabel] ||
+				e.ObjectOld.Annotations[constants.ActivatedAnnotation] != e.ObjectNew.Annotations[constants.ActivatedAnnotation] ||
+				teardownChanged
 		},
 		DeleteFunc: func(event.TypedDeleteEvent[*nvv1beta1.ComputeDomain]) bool {
 			return false
@@ -493,6 +494,14 @@ func cleanupComputeDomainPredicate() predicate.TypedPredicate[*nvv1beta1.Compute
 			return false
 		},
 	}
+}
+
+func isValidInitialTeardownTimestamp(oldTS, newTS string) bool {
+	if oldTS != "" || newTS == "" {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, newTS)
+	return err == nil
 }
 
 func workloadCleanupPredicate() predicate.TypedPredicate[*kueue.Workload] {

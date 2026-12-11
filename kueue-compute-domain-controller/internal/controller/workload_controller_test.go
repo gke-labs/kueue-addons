@@ -31,7 +31,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,7 +39,6 @@ import (
 	"k8s.io/client-go/tools/events"
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -450,6 +448,18 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			wantStatusApplyCount: 1,
 		},
+		"stale activated ComputeDomain message conflict returns without error or requeue": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("99").Obj(),
+			},
+			statusApplyErr:       errApplyConflict,
+			wantResult:           ctrl.Result{},
+			wantChecks:           []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
+			wantStatusApplyCount: 1,
+		},
 		"deleting ComputeDomain activated for current Workload ResourceVersion blocks new creation and keeps check Pending": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
@@ -543,6 +553,19 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:  0,
 			wantAPIReaderGetCount: new(0),
 		},
+		"missing ResourceClaimTemplate after claim template timeout keeps the fallback timer on status conflict": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().CreationTimestamp(expired).Obj(),
+			},
+			statusApplyErr:        errApplyConflict,
+			wantResult:            ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
+			wantChecks:            []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:    []*nvv1beta1.ComputeDomain{baseCD.Clone().CreationTimestamp(expired).Obj()},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(1),
+		},
 		"missing ResourceClaimTemplate after claim template timeout sets timeout message and emits Warning event": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
@@ -602,7 +625,7 @@ func TestWorkloadReconciler(t *testing.T) {
 				baseCD.Clone().CreationTimestamp(expired).Obj(),
 			},
 			statusApplyErr: errWorkloadNotFound,
-			wantResult:     ctrl.Result{},
+			wantResult:     ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
 			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().CreationTimestamp(expired).Obj(),
@@ -995,7 +1018,7 @@ func (tr *reconcileWriteTracker) buildClients(t *testing.T, tc workloadReconcile
 		WithScheme(scheme).
 		WithStatusSubresource(&kueue.Workload{}, &nvv1beta1.ComputeDomain{}).
 		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainWorkloadUIDIndexKey, indexComputeDomainByWorkloadUID).
-		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainUIDIndexKey, indexComputeDomainByUID).
+		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainUIDIndexKey, indexByUID).
 		WithInterceptorFuncs(tr.interceptorFuncs(t))
 	apiReaderBuilder := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -1288,6 +1311,11 @@ func TestWorkloadPredicate(t *testing.T) {
 		obj       *kueue.Workload
 		want      bool
 	}{
+		"create nil workload is ignored": {
+			eventKind: predicateEventCreate,
+			obj:       nil,
+			want:      false,
+		},
 		"create eligible pending workload": {
 			eventKind: predicateEventCreate,
 			obj:       eligible.Clone().Obj(),
@@ -1335,6 +1363,11 @@ func TestWorkloadPredicate(t *testing.T) {
 				AdmissionChecks(kueue.AdmissionCheckState{Name: "cd", State: kueue.CheckStateReady}).
 				Obj(),
 			want: false,
+		},
+		"update nil workload is ignored": {
+			eventKind: predicateEventUpdate,
+			obj:       nil,
+			want:      false,
 		},
 		"update eligible pending workload": {
 			eventKind: predicateEventUpdate,
@@ -1417,6 +1450,11 @@ func TestComputeDomainPredicate(t *testing.T) {
 		obj       *nvv1beta1.ComputeDomain
 		want      bool
 	}{
+		"create nil is ignored": {
+			eventKind: predicateEventCreate,
+			obj:       nil,
+			want:      false,
+		},
 		"create managed": {
 			eventKind: predicateEventCreate,
 			obj:       managed.Clone().Obj(),
@@ -1425,6 +1463,18 @@ func TestComputeDomainPredicate(t *testing.T) {
 		"create unmanaged": {
 			eventKind: predicateEventCreate,
 			obj:       unmanaged,
+			want:      false,
+		},
+		"update nil old is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    nil,
+			obj:       managed.Clone().Obj(),
+			want:      false,
+		},
+		"update nil new is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    managed.Clone().Obj(),
+			obj:       nil,
 			want:      false,
 		},
 		"update status-only on managed is ignored": {
@@ -1467,6 +1517,11 @@ func TestComputeDomainPredicate(t *testing.T) {
 			eventKind: predicateEventUpdate,
 			oldObj:    unmanaged,
 			obj:       unmanaged,
+			want:      false,
+		},
+		"delete nil is ignored": {
+			eventKind: predicateEventDelete,
+			obj:       nil,
 			want:      false,
 		},
 		"delete managed wakes waiting workload": {
@@ -1521,10 +1576,27 @@ func TestResourceClaimTemplatePredicate(t *testing.T) {
 		obj       *resourcev1.ResourceClaimTemplate
 		want      bool
 	}{
+		"create nil template is ignored": {
+			eventKind: predicateEventCreate,
+			obj:       nil,
+			want:      false,
+		},
 		"create workload claim template": {
 			eventKind: predicateEventCreate,
 			obj:       valid.Clone().Obj(),
 			want:      true,
+		},
+		"update nil old template is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    nil,
+			obj:       valid.Clone().Obj(),
+			want:      false,
+		},
+		"update nil new template is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    valid.Clone().Obj(),
+			obj:       nil,
+			want:      false,
 		},
 		"update metadata-only on already relevant template is ignored": {
 			eventKind: predicateEventUpdate,
@@ -1652,7 +1724,7 @@ func TestEventMappers(t *testing.T) {
 	}
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainUIDIndexKey, indexComputeDomainByUID).
+		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainUIDIndexKey, indexByUID).
 		WithObjects(cd, unownedCD, mismatchedOwnerCD).
 		Build()
 
@@ -1725,89 +1797,6 @@ func TestEventMappers(t *testing.T) {
 			})
 		}
 	})
-}
-
-func TestCacheOptions(t *testing.T) {
-	testCases := map[string]struct {
-		resyncPeriod   time.Duration
-		wantSyncPeriod *time.Duration
-	}{
-		"zero resync period leaves ComputeDomain SyncPeriod nil": {
-			resyncPeriod:   0,
-			wantSyncPeriod: nil,
-		},
-		"positive resync period sets ComputeDomain SyncPeriod": {
-			resyncPeriod:   10 * time.Minute,
-			wantSyncPeriod: new(10 * time.Minute),
-		},
-	}
-
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			cacheOpts, err := CacheOptions(tc.resyncPeriod)
-			if err != nil {
-				t.Fatalf("unexpected CacheOptions() error: %v", err)
-			}
-
-			var (
-				cdOpts  cache.ByObject
-				rctOpts cache.ByObject
-				podOpts cache.ByObject
-				hasCD   bool
-				hasRCT  bool
-				hasPod  bool
-			)
-			for obj, cfg := range cacheOpts.ByObject {
-				switch obj.(type) {
-				case *nvv1beta1.ComputeDomain:
-					cdOpts = cfg
-					hasCD = true
-				case *resourcev1.ResourceClaimTemplate:
-					rctOpts = cfg
-					hasRCT = true
-				case *corev1.Pod:
-					podOpts = cfg
-					hasPod = true
-				}
-			}
-			if !hasCD || !hasRCT || !hasPod {
-				t.Fatalf("ByObject hasCD = %v, hasRCT = %v, hasPod = %v, want all true", hasCD, hasRCT, hasPod)
-			}
-
-			if cdOpts.Label == nil || !cdOpts.Label.Matches(labels.Set{constants.WorkloadUIDLabel: "uid-1"}) {
-				t.Errorf("ComputeDomain selector did not match managed label")
-			}
-			if cdOpts.Label == nil || cdOpts.Label.Matches(labels.Set{}) {
-				t.Errorf("ComputeDomain selector matched unlabeled object")
-			}
-			if diff := cmp.Diff(tc.wantSyncPeriod, cdOpts.SyncPeriod); diff != "" {
-				t.Errorf("unexpected ComputeDomain SyncPeriod (-want,+got):\n%s", diff)
-			}
-
-			if rctOpts.Label == nil || !rctOpts.Label.Matches(labels.Set{
-				constants.DriverComputeDomainLabel:       "cd-uid-1",
-				constants.DriverComputeDomainTargetLabel: constants.DriverComputeDomainTargetWorkload,
-			}) {
-				t.Errorf("ResourceClaimTemplate selector did not match workload template")
-			}
-			if rctOpts.Label == nil || rctOpts.Label.Matches(labels.Set{
-				constants.DriverComputeDomainLabel:       "cd-uid-1",
-				constants.DriverComputeDomainTargetLabel: "Daemon",
-			}) {
-				t.Errorf("ResourceClaimTemplate selector matched daemon template")
-			}
-
-			if podOpts.Label == nil || !podOpts.Label.Matches(labels.Set{constants.PodComputeDomainLabel: "cd-1"}) {
-				t.Errorf("Pod selector did not match managed label")
-			}
-			if podOpts.Label == nil || podOpts.Label.Matches(labels.Set{}) {
-				t.Errorf("Pod selector matched unlabeled Pod")
-			}
-			if podOpts.Transform == nil {
-				t.Errorf("Pod cache Transform = nil, want non-nil")
-			}
-		})
-	}
 }
 
 func TestCheckFieldOwner(t *testing.T) {

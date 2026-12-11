@@ -395,6 +395,11 @@ func TestAdmissionCheckPredicate(t *testing.T) {
 		obj       *kueue.AdmissionCheck
 		want      bool
 	}{
+		"create nil admissioncheck is ignored": {
+			eventKind: predicateEventCreate,
+			obj:       nil,
+			want:      false,
+		},
 		"create managed": {
 			eventKind: predicateEventCreate,
 			obj:       managed,
@@ -408,6 +413,11 @@ func TestAdmissionCheckPredicate(t *testing.T) {
 		"create deleting": {
 			eventKind: predicateEventCreate,
 			obj:       deleting,
+			want:      false,
+		},
+		"update nil admissioncheck is ignored": {
+			eventKind: predicateEventUpdate,
+			obj:       nil,
 			want:      false,
 		},
 		"update managed": {
