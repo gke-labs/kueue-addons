@@ -259,8 +259,8 @@ func (r *CleanupReconciler) findManagedAdmissionCheck(
 		return nil, err
 	}
 	var matched *kueue.AdmissionCheckState
-	for i := range ownedChecks {
-		state := &ownedChecks[i].state
+	for _, owned := range ownedChecks {
+		state := &owned.state
 		if state.State == kueue.CheckStateReady && slices.ContainsFunc(state.PodSetUpdates, func(psu kueue.PodSetUpdate) bool {
 			return psu.Labels[constants.PodComputeDomainLabel] == cdName
 		}) {

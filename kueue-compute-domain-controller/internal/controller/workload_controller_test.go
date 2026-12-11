@@ -381,6 +381,17 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			wantStatusApplyCount: 0,
 		},
+		"duplicate managed admission checks stop after the Workload is deleted concurrently": {
+			workload: baseWL.Clone().
+				AdmissionChecks(pendingCheck, pendingCheck2, otherCheck).
+				Obj(),
+			admissionChecks:       []*kueue.AdmissionCheck{managedAC, managedAC2, otherAC},
+			statusApplyErr:        errWorkloadNotFound,
+			wantChecks:            []kueue.AdmissionCheckState{pendingCheck, pendingCheck2, otherCheck},
+			wantStatusApplyCount:  1,
+			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
+			wantFieldOwners:       []string{checkFieldOwner(testACName)},
+		},
 		"no matching podsets deletes unactivated ComputeDomain and marks Ready": {
 			workload: baseWL.Clone().
 				PodSets(
@@ -582,6 +593,21 @@ func TestWorkloadReconciler(t *testing.T) {
 				baseCD.Clone().CreationTimestamp(expired).Obj(),
 			},
 			wantStatusApplyCount:  0,
+			wantAPIReaderGetCount: new(1),
+		},
+		"missing ResourceClaimTemplate after claim template timeout skips the event when the Workload is deleted concurrently": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().CreationTimestamp(expired).Obj(),
+			},
+			statusApplyErr: errWorkloadNotFound,
+			wantResult:     ctrl.Result{},
+			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().CreationTimestamp(expired).Obj(),
+			},
+			wantStatusApplyCount:  1,
 			wantAPIReaderGetCount: new(1),
 		},
 		"cache-lag duplicate unactivated ComputeDomains keeps oldest and deletes extras": {
@@ -1043,29 +1069,37 @@ func (tr *reconcileWriteTracker) assertStatusApply(t *testing.T, tc workloadReco
 			}
 		}
 	}
-	if !tr.statusApply.Force {
-		t.Errorf("expected ForceOwnership on SSA status apply")
+	wantForces := make([]bool, len(tr.statusApply.Applied))
+	for i := range wantForces {
+		wantForces[i] = true
 	}
-	firstApplied := tr.statusApply.Applied[0]
-	if firstApplied == nil {
-		t.Fatalf("expected WorkloadApplyConfiguration payload")
+	if diff := cmp.Diff(wantForces, tr.statusApply.Forces); diff != "" {
+		t.Errorf("unexpected ForceOwnership values (-want,+got):\n%s", diff)
 	}
-	for _, applied := range tr.statusApply.Applied {
+	var prevRV string
+	for i, applied := range tr.statusApply.Applied {
+		if applied == nil {
+			t.Fatalf("expected non-nil WorkloadApplyConfiguration payload at index %d", i)
+		}
 		if applied.Spec != nil {
-			t.Errorf("expected SSA status apply payload to omit spec")
+			t.Errorf("status apply %d: expected SSA status apply payload to omit spec", i)
 		}
-	}
-	var gotRV string
-	if firstApplied.ObjectMetaApplyConfiguration != nil && firstApplied.ResourceVersion != nil {
-		gotRV = *firstApplied.ResourceVersion
-	}
-	if gotRV == "" {
-		t.Errorf("expected non-empty SSA resourceVersion")
-	}
-	if tc.workload != nil {
-		if diff := cmp.Diff(tc.workload.ResourceVersion, gotRV); diff != "" {
-			t.Errorf("unexpected SSA resourceVersion (-want,+got):\n%s", diff)
+		var gotRV string
+		if applied.ObjectMetaApplyConfiguration != nil && applied.ResourceVersion != nil {
+			gotRV = *applied.ResourceVersion
 		}
+		if gotRV == "" {
+			t.Errorf("status apply %d: expected non-empty SSA resourceVersion", i)
+		}
+		if i == 0 && tc.workload != nil {
+			if diff := cmp.Diff(tc.workload.ResourceVersion, gotRV); diff != "" {
+				t.Errorf("status apply %d: unexpected SSA resourceVersion (-want,+got):\n%s", i, diff)
+			}
+		}
+		if i > 0 && gotRV == prevRV {
+			t.Errorf("status apply %d: resourceVersion %q was not refreshed after the previous apply", i, gotRV)
+		}
+		prevRV = gotRV
 	}
 	if tc.wantAppliedCheckNames != nil {
 		var gotCheckNames []kueue.AdmissionCheckReference
@@ -1509,6 +1543,36 @@ func TestResourceClaimTemplatePredicate(t *testing.T) {
 			oldObj:    valid.Clone().Obj(),
 			obj:       valid.Clone().ComputeDomainUID("cd-uid-new").Obj(),
 			want:      true,
+		},
+		"update starting deletion of relevant template triggers": {
+			eventKind: predicateEventUpdate,
+			oldObj:    valid.Clone().Obj(),
+			obj: valid.Clone().
+				Finalizers(constants.DriverComputeDomainLabel).
+				DeletionTimestamp(now).
+				Obj(),
+			want: true,
+		},
+		"update of already deleting template is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj: valid.Clone().
+				Finalizers(constants.DriverComputeDomainLabel).
+				DeletionTimestamp(now).
+				Obj(),
+			obj: valid.Clone().
+				Finalizers(constants.DriverComputeDomainLabel, "other-finalizer").
+				DeletionTimestamp(now).
+				Obj(),
+			want: false,
+		},
+		"update starting deletion of unlabeled template is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    utiltesting.MakeResourceClaimTemplate("rct", "ns").Obj(),
+			obj: utiltesting.MakeResourceClaimTemplate("rct", "ns").
+				Finalizers(constants.DriverComputeDomainLabel).
+				DeletionTimestamp(now).
+				Obj(),
+			want: false,
 		},
 		"create daemon claim template is ignored": {
 			eventKind: predicateEventCreate,

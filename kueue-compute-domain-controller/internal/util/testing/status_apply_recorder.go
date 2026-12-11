@@ -30,6 +30,8 @@ import (
 
 // StatusApplyRecorder intercepts fake client write verbs to enforce SSA-only status writes
 // and capture the typed ApplyConfiguration payload for assertions.
+// Fields are protected by mu during interceptor callbacks; tests only read them after all
+// synchronous Reconcile calls return (async callers would need locked accessors).
 type StatusApplyRecorder[T runtime.ApplyConfiguration] struct {
 	mu                sync.Mutex
 	ApplyErr          error
@@ -38,6 +40,7 @@ type StatusApplyRecorder[T runtime.ApplyConfiguration] struct {
 	FieldOwner        string
 	FieldOwners       []string
 	Force             bool
+	Forces            []bool
 	LastApplied       T
 	Applied           []T
 	UnexpectedWriteOp string
@@ -119,7 +122,9 @@ func (r *StatusApplyRecorder[T]) InterceptorFuncs() interceptor.Funcs {
 			r.ApplyCount++
 			r.FieldOwner = applyOpts.FieldManager
 			r.FieldOwners = append(r.FieldOwners, applyOpts.FieldManager)
-			r.Force = applyOpts.Force != nil && *applyOpts.Force
+			force := applyOpts.Force != nil && *applyOpts.Force
+			r.Force = force
+			r.Forces = append(r.Forces, force)
 			r.LastApplied = snapshot
 			r.Applied = append(r.Applied, snapshot)
 			onApply := r.OnApply

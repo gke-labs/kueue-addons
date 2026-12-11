@@ -172,7 +172,8 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err := deleteActiveUnactivatedComputeDomains(ctx, r.client, cds, "unsupported-parameters"); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.updatePendingCheckMessage(ctx, wl, check, conditionMessageParametersNotSupported); err != nil {
+		ok, err := r.updatePendingCheckMessage(ctx, wl, check, conditionMessageParametersNotSupported)
+		if err != nil || !ok {
 			return ctrl.Result{}, err
 		}
 		ctrl.LoggerFrom(ctx).V(3).Info(
@@ -192,7 +193,8 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	if staleCD := findStaleActivatedComputeDomain(cds, wl.ResourceVersion); staleCD != nil {
 		msg := fmt.Sprintf("Waiting for stale ComputeDomain %q teardown", staleCD.Name)
-		if err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
+		ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
+		if err != nil || !ok {
 			return ctrl.Result{}, err
 		}
 		log.V(2).Info("Delaying ComputeDomain creation until stale ComputeDomain is deleted", "computeDomain", staleCD.Name)
@@ -206,7 +208,8 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err := deleteActiveComputeDomains(ctx, r.client, activeCDs, "unneeded"); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.markCheckReady(ctx, wl, check, msgNoManagedResources, nil); err != nil {
+		applied, err := r.markCheckReady(ctx, wl, check, msgNoManagedResources, nil)
+		if err != nil || !applied {
 			return ctrl.Result{}, err
 		}
 		log.V(2).Info("Marked AdmissionCheck Ready without ComputeDomain because no PodSets request managed resources", "admissionCheck", check.Name)
@@ -223,7 +226,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if deletingCD != nil {
 		msg := fmt.Sprintf("Waiting for deleting ComputeDomain %q to finish", deletingCD.Name)
-		if err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
+		if _, err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
@@ -319,7 +322,8 @@ func (r *WorkloadReconciler) handleDuplicateChecks(
 			WithState(kueue.CheckStatePending).
 			WithLastTransitionTime(transitionTime).
 			WithMessage(msgDuplicateAdmissionChecks)
-		if err := r.applyCheckState(ctx, wl, checkApply); err != nil {
+		applied, err := r.applyCheckState(ctx, wl, checkApply)
+		if err != nil || !applied {
 			return err
 		}
 	}
@@ -446,7 +450,8 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 		}
 		if check.Message != "" {
 			msg := fmt.Sprintf("Waiting for ResourceClaimTemplate %q", replacement.Name)
-			if err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
+			ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
+			if err != nil || !ok {
 				return ctrl.Result{}, err
 			}
 		}
@@ -489,7 +494,8 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 ) (ctrl.Result, error) {
 	msg := fmt.Sprintf("ResourceClaimTemplate %q for ComputeDomain %q has not been created yet", cd.Name, cd.Name)
 	changed := check.Message != msg
-	if err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
+	ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
+	if err != nil || !ok {
 		return ctrl.Result{}, err
 	}
 	if changed && r.recorder != nil {
@@ -553,7 +559,8 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 	}
 
 	msg := fmt.Sprintf("ComputeDomain %q is ready", cd.Name)
-	if err := r.markCheckReady(ctx, wl, check, msg, podSetUpdates); err != nil {
+	applied, err := r.markCheckReady(ctx, wl, check, msg, podSetUpdates)
+	if err != nil || !applied {
 		return err
 	}
 	ctrl.LoggerFrom(ctx).V(2).Info(
@@ -565,14 +572,16 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 	return nil
 }
 
+// updatePendingCheckMessage keeps check Pending with message via SSA when it has drifted.
+// It returns false with nil error only if the Workload was deleted concurrently.
 func (r *WorkloadReconciler) updatePendingCheckMessage(
 	ctx context.Context,
 	wl *kueue.Workload,
 	check kueue.AdmissionCheckState,
 	message string,
-) error {
+) (bool, error) {
 	if check.State == kueue.CheckStatePending && check.Message == message {
-		return nil
+		return true, nil
 	}
 	transitionTime := check.LastTransitionTime
 	if transitionTime.IsZero() {
@@ -586,13 +595,15 @@ func (r *WorkloadReconciler) updatePendingCheckMessage(
 	return r.applyCheckState(ctx, wl, checkApply)
 }
 
+// markCheckReady sets check Ready with message and optional PodSetUpdates via SSA.
+// It returns false with nil error if the Workload was deleted concurrently.
 func (r *WorkloadReconciler) markCheckReady(
 	ctx context.Context,
 	wl *kueue.Workload,
 	check kueue.AdmissionCheckState,
 	message string,
 	podSetUpdates []*kueueac.PodSetUpdateApplyConfiguration,
-) error {
+) (bool, error) {
 	checkApply := kueueac.AdmissionCheckState().
 		WithName(check.Name).
 		WithState(kueue.CheckStateReady).
@@ -616,11 +627,14 @@ func checkFieldOwner(checkName kueue.AdmissionCheckReference) string {
 	return owner[:maxFieldManagerLen-len(suffix)] + suffix
 }
 
+// applyCheckState applies a single AdmissionCheckState update to wl via SSA using an
+// optimistic lock on wl.ResourceVersion. It returns false with nil error when wl is
+// no longer found, and otherwise refreshes wl.ResourceVersion from the server response.
 func (r *WorkloadReconciler) applyCheckState(
 	ctx context.Context,
 	wl *kueue.Workload,
 	check *kueueac.AdmissionCheckStateApplyConfiguration,
-) error {
+) (bool, error) {
 	// Keep WithResourceVersion(wl.ResourceVersion): it is the optimistic-lock partner
 	// to ActivatedAnnotation=<wl.ResourceVersion>, guaranteeing Ready cannot commit
 	// once the Workload moves past the version recorded on the ComputeDomain.
@@ -636,14 +650,14 @@ func (r *WorkloadReconciler) applyCheckState(
 		client.ForceOwnership,
 	); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("applying Workload admission check status: %w", err)
+		return false, fmt.Errorf("applying Workload admission check status: %w", err)
 	}
 	if wlApply.ObjectMetaApplyConfiguration != nil && wlApply.ResourceVersion != nil && *wlApply.ResourceVersion != "" {
 		wl.ResourceVersion = *wlApply.ResourceVersion
 	}
-	return nil
+	return true, nil
 }
 
 // SetupWithManager registers watches for WorkloadReconciler.
@@ -830,10 +844,14 @@ func resourceClaimTemplatePredicate() predicate.TypedPredicate[*resourcev1.Resou
 			return isRelevant(e.Object)
 		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*resourcev1.ResourceClaimTemplate]) bool {
+			oldRelevant := isRelevant(e.ObjectOld)
 			if !isRelevant(e.ObjectNew) {
-				return false
+				// Wake up immediately when an active relevant template enters deletion so
+				// reconcileClaimTemplate can recreate the ComputeDomain without waiting
+				// for claimTemplateTimeout.
+				return oldRelevant && !e.ObjectNew.DeletionTimestamp.IsZero()
 			}
-			return !isRelevant(e.ObjectOld) ||
+			return !oldRelevant ||
 				e.ObjectOld.Labels[constants.DriverComputeDomainLabel] != e.ObjectNew.Labels[constants.DriverComputeDomainLabel]
 		},
 		DeleteFunc: func(event.TypedDeleteEvent[*resourcev1.ResourceClaimTemplate]) bool {
