@@ -15,6 +15,7 @@ require (
 	k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
 	sigs.k8s.io/controller-runtime v0.25.3
 	sigs.k8s.io/dra-driver-nvidia-gpu v0.5.1
+	sigs.k8s.io/jobset v0.13.1
 	sigs.k8s.io/kueue v0.21.0
 )
 
