@@ -37,7 +37,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 
 	defaultInternalCert := InternalCertManagement{
 		Enable:                           false,
-		Namespace:                        "kueue-addons-system",
+		Namespace:                        "kueue-compute-domain-system",
 		WebhookServiceName:               "kueue-compute-domain-webhook-service",
 		WebhookSecretName:                "kueue-compute-domain-webhook-server-cert",
 		MutatingWebhookConfigurationName: "kueue-compute-domain-mutating-webhook-configuration",
@@ -66,7 +66,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			wantWebhookPort:         9443,
 			wantInternalCert: &InternalCertManagement{
 				Enable:                           true,
-				Namespace:                        "kueue-addons-system",
+				Namespace:                        "kueue-compute-domain-system",
 				WebhookServiceName:               "kueue-compute-domain-webhook-service",
 				WebhookSecretName:                "kueue-compute-domain-webhook-server-cert",
 				MutatingWebhookConfigurationName: "kueue-compute-domain-mutating-webhook-configuration",

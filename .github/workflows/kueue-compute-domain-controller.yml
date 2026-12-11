@@ -100,7 +100,14 @@ jobs:
         env:
           KIND_VERSION: v0.33.0
         run: |
-          curl -fsSL -o ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-$(go env GOARCH)"
+          arch="$(go env GOARCH)"
+          case "${arch}" in
+            amd64) expected_sha="aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d" ;;
+            arm64) expected_sha="20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2" ;;
+            *) echo "Unsupported GOARCH for kind: ${arch}" >&2; exit 1 ;;
+          esac
+          curl -fsSL -o ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-${arch}"
+          echo "${expected_sha}  ./kind" | sha256sum -c -
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
 
@@ -108,8 +115,6 @@ jobs:
         run: kind version
 
       - name: Running Test e2e
-        env:
-          CERT_MANAGER_INSTALL_SKIP: "true"
         run: |
           go mod tidy -diff
           make test-e2e

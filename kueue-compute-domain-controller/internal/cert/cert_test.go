@@ -39,7 +39,7 @@ func TestBuildCertRotatorConfig(t *testing.T) {
 	}{
 		"bootstrap rotator with the default resource names": {
 			opts: Options{
-				Namespace:                        "kueue-addons-system",
+				Namespace:                        "kueue-compute-domain-system",
 				WebhookServiceName:               "kueue-compute-domain-webhook-service",
 				WebhookSecretName:                "kueue-compute-domain-webhook-server-cert",
 				MutatingWebhookConfigurationName: "kueue-compute-domain-mutating-webhook-configuration",
@@ -50,7 +50,7 @@ func TestBuildCertRotatorConfig(t *testing.T) {
 			controllerName: "cert-rotator-bootstrap",
 			want: &rotator.CertRotator{
 				SecretKey: types.NamespacedName{
-					Namespace: "kueue-addons-system",
+					Namespace: "kueue-compute-domain-system",
 					Name:      "kueue-compute-domain-webhook-server-cert",
 				},
 				CertDir:        "/tmp/k8s-webhook-server/serving-certs",
@@ -58,9 +58,9 @@ func TestBuildCertRotatorConfig(t *testing.T) {
 				KeyName:        "tls.key",
 				CAName:         "kueue-compute-domain-ca",
 				CAOrganization: "kueue-compute-domain",
-				DNSName:        "kueue-compute-domain-webhook-service.kueue-addons-system.svc",
+				DNSName:        "kueue-compute-domain-webhook-service.kueue-compute-domain-system.svc",
 				ExtraDNSNames: []string{
-					"kueue-compute-domain-webhook-service.kueue-addons-system.svc.cluster.local",
+					"kueue-compute-domain-webhook-service.kueue-compute-domain-system.svc.cluster.local",
 				},
 				ControllerName: "cert-rotator-bootstrap",
 				Webhooks: []rotator.WebhookInfo{{

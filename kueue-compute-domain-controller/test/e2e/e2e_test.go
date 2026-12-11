@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Google LLC
@@ -20,16 +19,15 @@ limitations under the License.
 package e2e
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -47,70 +45,58 @@ import (
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
 )
 
-// namespace where the project is deployed in
-const namespace = "kueue-addons-system"
+const (
+	// namespace where the project is deployed.
+	namespace = "kueue-compute-domain-system"
+	// serviceAccountName created for the project.
+	serviceAccountName = "kueue-compute-domain-controller-manager"
+	// metricsServiceName is the name of the metrics service of the project.
+	metricsServiceName = "kueue-compute-domain-controller-manager-metrics-service"
+	// metricsRoleBindingName is the name of the RBAC binding allowing access to metrics.
+	metricsRoleBindingName = "kueue-compute-domain-metrics-binding"
 
-// serviceAccountName created for the project
-const serviceAccountName = "kueue-compute-domain-controller-manager"
+	gpuResource        = corev1.ResourceName("nvidia.com/gpu")
+	jobUIDLabel        = "kueue.x-k8s.io/job-uid"
+	defaultQuotaAmount = "8"
+	defaultMemoryQuota = "8Gi"
 
-// metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "kueue-compute-domain-controller-manager-metrics-service"
-
-// metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "kueue-compute-domain-metrics-binding"
-
-// webhookServiceName is the name of the webhook service created by config/default.
-const webhookServiceName = "kueue-compute-domain-webhook-service"
-
-// mutatingWebhookConfigName is the name of the MutatingWebhookConfiguration created by config/default.
-const mutatingWebhookConfigName = "kueue-compute-domain-mutating-webhook-configuration"
-
-// webhookTestImage is a lightweight image used for webhook Pod creation tests.
-const webhookTestImage = "registry.k8s.io/pause:3.10"
-
-// trainerContainerName is the container name used for GPU/webhook test Pods.
-const trainerContainerName = "trainer"
-
-// existingClaimName is a pre-existing Pod ResourceClaim name preserved across webhook mutation.
-const existingClaimName = "existing-claim"
+	// webhookServiceName is the name of the webhook service created by config/default.
+	webhookServiceName = "kueue-compute-domain-webhook-service"
+	// mutatingWebhookConfigName is the name of the MutatingWebhookConfiguration created by config/default.
+	mutatingWebhookConfigName = "kueue-compute-domain-mutating-webhook-configuration"
+	// webhookTestImage is a lightweight image used for webhook Pod creation tests.
+	webhookTestImage = "registry.k8s.io/pause:3.10"
+	// trainerContainerName is the container name used for GPU/webhook test Pods.
+	trainerContainerName = "trainer"
+	// existingClaimName is a pre-existing Pod ResourceClaim name preserved across webhook mutation.
+	existingClaimName = "existing-claim"
+)
 
 var _ = Describe("Manager", Ordered, func() {
-	var controllerPodName string
-
-	// Before running the tests, set up the environment by creating the namespace,
-	// enforce the restricted security policy to the namespace, installing CRDs,
-	// and deploying the controller.
-	BeforeAll(func() {
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
-
-		By("labeling the namespace to enforce the restricted security policy")
-		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
-
+	// Before running the tests, install CRDs and deploy the controller into its
+	// dedicated PSS-restricted namespace from config/default.
+	BeforeAll(func(ctx SpecContext) {
 		By("installing CRDs")
-		cmd = exec.Command("make", "install")
-		_, err = utils.Run(cmd)
+		cmd := exec.Command("make", "install")
+		_, err := utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
 		By("deploying the controller-manager")
 		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
+
+		By("verifying the deployed namespace enforces the restricted Pod Security Standard")
+		ns := &corev1.Namespace{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: namespace}, ns)).To(Succeed())
+		Expect(ns.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/enforce", "restricted"))
+		Expect(ns.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/audit", "restricted"))
+		Expect(ns.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/warn", "restricted"))
 	})
 
 	// After all tests have been executed, clean up by undeploying the controller, uninstalling CRDs,
 	// and deleting the namespace.
 	AfterAll(func() {
-		By("cleaning up the curl pod for metrics")
-		Expect(utils.KubectlDelete("pod", "curl-metrics", "-n", namespace)).To(
-			Succeed(), "Failed to delete the curl pod",
-		)
-
 		By("undeploying the controller-manager")
 		cmd := exec.Command("make", "undeploy", "ignore-not-found=true")
 		_, err := utils.Run(cmd)
@@ -129,54 +115,60 @@ var _ = Describe("Manager", Ordered, func() {
 
 	// After each test, check for failures and collect logs, events,
 	// and pod descriptions for debugging.
-	AfterEach(func() {
+	AfterEach(func(ctx SpecContext) {
 		specReport := CurrentSpecReport()
-		if specReport.Failed() {
+		if !specReport.Failed() {
+			return
+		}
+
+		pod, podErr := getControllerPod(ctx)
+		if podErr == nil {
 			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
-			controllerLogs, err := utils.Run(cmd)
-			if err == nil {
+			cmd := exec.Command("kubectl", "logs", pod.Name, "-n", namespace)
+			if controllerLogs, err := utils.Run(cmd); err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
 			} else {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Controller logs: %s", err)
 			}
 
-			By("Fetching Kubernetes events")
-			cmd = exec.Command("kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
-			eventsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
-			}
-
-			By("Fetching curl-metrics logs")
-			cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-			metricsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n %s", metricsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get curl-metrics logs: %s", err)
-			}
-
 			By("Fetching controller manager pod description")
-			cmd = exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", namespace)
-			podDescription, err := utils.Run(cmd)
-			if err == nil {
-				fmt.Println("Pod description:\n", podDescription)
+			cmd = exec.Command("kubectl", "describe", "pod", pod.Name, "-n", namespace)
+			if podDescription, err := utils.Run(cmd); err == nil {
+				_, _ = fmt.Fprintf(GinkgoWriter, "Pod description:\n%s\n", podDescription)
 			} else {
-				fmt.Println("Failed to describe controller pod")
+				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to describe controller pod: %s\n", err)
 			}
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to locate controller pod for logs: %s\n", podErr)
+			cmd := exec.Command("kubectl", "logs", "-n", namespace, "-l", "control-plane=controller-manager")
+			if controllerLogs, err := utils.Run(cmd); err == nil {
+				_, _ = fmt.Fprintf(GinkgoWriter, "Fallback controller logs:\n%s\n", controllerLogs)
+			}
+		}
 
-			By("Fetching Kueue controller manager logs")
-			cmd = exec.Command("kubectl", "logs", "-n", "kueue-system",
-				"-l", "control-plane=controller-manager", "--tail=100")
-			kueueLogs, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Kueue controller logs:\n%s\n", kueueLogs)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kueue controller logs: %s\n", err)
-			}
+		By("Fetching Kubernetes events")
+		cmd := exec.Command("kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
+		if eventsOutput, err := utils.Run(cmd); err == nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
+		}
+
+		By("Fetching curl-metrics logs")
+		cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
+		if metricsOutput, err := utils.Run(cmd); err == nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n %s", metricsOutput)
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get curl-metrics logs: %s", err)
+		}
+
+		By("Fetching Kueue controller manager logs")
+		cmd = exec.Command("kubectl", "logs", "-n", "kueue-system",
+			"-l", "control-plane=controller-manager", "--tail=100")
+		if kueueLogs, err := utils.Run(cmd); err == nil {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Kueue controller logs:\n%s\n", kueueLogs)
+		} else {
+			_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kueue controller logs: %s\n", err)
 		}
 	})
 
@@ -184,39 +176,18 @@ var _ = Describe("Manager", Ordered, func() {
 	SetDefaultEventuallyPollingInterval(time.Second)
 
 	Context("Manager", func() {
-		It("should run successfully", func() {
+		It("should run successfully", func(ctx SpecContext) {
 			By("validating that the controller-manager pod is running as expected")
 			verifyControllerUp := func(g Gomega) {
-				By("getting the name of the controller-manager pod")
-				cmd := exec.Command("kubectl", "get",
-					"pods", "-l", "control-plane=controller-manager",
-					"-o", "go-template={{ range .items }}"+
-						"{{ if not .metadata.deletionTimestamp }}"+
-						"{{ .metadata.name }}"+
-						"{{ \"\\n\" }}{{ end }}{{ end }}",
-					"-n", namespace,
-				)
-
-				podOutput, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod information")
-				podNames := utils.GetNonEmptyLines(podOutput)
-				g.Expect(podNames).To(HaveLen(1), "expected 1 controller pod running")
-				controllerPodName = podNames[0]
-				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
-
-				By("validating the pod's status")
-				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", namespace,
-				)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Running"), "Incorrect controller-manager pod status")
+				pod, err := getControllerPod(ctx)
+				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod")
+				g.Expect(pod.Name).To(ContainSubstring("controller-manager"))
+				g.Expect(pod.Status.Phase).To(Equal(corev1.PodRunning), "Incorrect controller-manager pod status")
 			}
 			Eventually(verifyControllerUp).Should(Succeed())
 		})
 
-		It("should ensure the metrics endpoint is serving metrics", func() {
+		It("should ensure the metrics endpoint is serving metrics", func(ctx SpecContext) {
 			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
 			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
 				"--clusterrole=kueue-compute-domain-metrics-reader",
@@ -224,6 +195,9 @@ var _ = Describe("Manager", Ordered, func() {
 			)
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
+			DeferCleanup(func() {
+				Expect(utils.KubectlDelete("clusterrolebinding", metricsRoleBindingName)).To(Succeed())
+			})
 
 			By("validating that the metrics service is available")
 			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace)
@@ -231,23 +205,22 @@ var _ = Describe("Manager", Ordered, func() {
 			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
 
 			By("getting the service account token")
-			token, err := serviceAccountToken()
-			Expect(err).NotTo(HaveOccurred())
+			token := serviceAccountToken(ctx)
 			Expect(token).NotTo(BeEmpty())
 
+			var podName string
 			By("ensuring the controller pod is ready")
 			verifyControllerPodReady := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pod", controllerPodName, "-n", namespace,
-					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("True"), "Controller pod not ready")
+				pod, podErr := getControllerPod(ctx)
+				g.Expect(podErr).NotTo(HaveOccurred())
+				g.Expect(isPodReady(pod)).To(BeTrue(), "Controller pod not ready")
+				podName = pod.Name
 			}
 			Eventually(verifyControllerPodReady, 3*time.Minute, time.Second).Should(Succeed())
 
 			By("verifying that the controller manager is serving the metrics server")
 			verifyMetricsServerStarted := func(g Gomega) {
-				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
+				cmd := exec.Command("kubectl", "logs", podName, "-n", namespace)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(ContainSubstring("Serving metrics server"),
@@ -258,6 +231,14 @@ var _ = Describe("Manager", Ordered, func() {
 			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
 
 			By("creating the curl-metrics pod to access the metrics endpoint")
+			curlCmd := fmt.Sprintf(
+				"for i in $(seq 1 30); do "+
+					"curl -f -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics "+
+					"&& exit 0 || sleep 2; done; exit 1",
+				token,
+				metricsServiceName,
+				namespace,
+			)
 			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
 				"--namespace", namespace,
 				"--image=curlimages/curl:latest",
@@ -268,9 +249,7 @@ var _ = Describe("Manager", Ordered, func() {
 							"name": "curl",
 							"image": "curlimages/curl:latest",
 							"command": ["/bin/sh", "-c"],
-							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-							],
+							"args": [%q],
 							"securityContext": {
 								"readOnlyRootFilesystem": true,
 								"allowPrivilegeEscalation": false,
@@ -286,9 +265,12 @@ var _ = Describe("Manager", Ordered, func() {
 						}],
 						"serviceAccountName": "%s"
 					}
-				}`, token, metricsServiceName, namespace, serviceAccountName))
+				}`, curlCmd, serviceAccountName))
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
+			DeferCleanup(func() {
+				Expect(utils.KubectlDelete("pod", "curl-metrics", "-n", namespace)).To(Succeed())
+			})
 
 			By("waiting for the curl-metrics pod to complete.")
 			verifyCurlUp := func(g Gomega) {
@@ -484,12 +466,11 @@ var _ = Describe("Manager", Ordered, func() {
 
 		It("should admit a Kueue-managed Job with an activated ComputeDomain", func(ctx SpecContext) {
 			const (
-				rfName      = kueue.ResourceFlavorReference("gb200-e2e")
-				acName      = kueue.AdmissionCheckReference("compute-domain-job-e2e")
-				cqName      = kueue.ClusterQueueReference("gb200-cq-e2e")
-				lqName      = "gb200-lq-e2e"
-				jobName     = "train-job-e2e"
-				gpuResource = corev1.ResourceName("nvidia.com/gpu")
+				rfName  = kueue.ResourceFlavorReference("gb200-e2e")
+				acName  = kueue.AdmissionCheckReference("compute-domain-job-e2e")
+				cqName  = kueue.ClusterQueueReference("gb200-cq-e2e")
+				lqName  = "gb200-lq-e2e"
+				jobName = "train-job-e2e"
 			)
 			gpuOne := corev1.ResourceList{gpuResource: resource.MustParse("1")}
 			cpuSmall := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
@@ -512,9 +493,9 @@ var _ = Describe("Manager", Ordered, func() {
 			cq := utiltesting.MakeClusterQueue(string(cqName)).
 				ResourceGroup(
 					utiltesting.MakeFlavorQuotas(rfName).
-						Resource(corev1.ResourceCPU, "8").
-						Resource(corev1.ResourceMemory, "8Gi").
-						Resource(gpuResource, "8").
+						Resource(corev1.ResourceCPU, defaultQuotaAmount).
+						Resource(corev1.ResourceMemory, defaultMemoryQuota).
+						Resource(gpuResource, defaultQuotaAmount).
 						Obj(),
 				).
 				AdmissionCheckStrategy(kueue.AdmissionCheckStrategyRule{
@@ -554,7 +535,7 @@ var _ = Describe("Manager", Ordered, func() {
 				Parallelism(2).
 				Completions(2).
 				InitContainer("gpu-init", nil, gpuOne).
-				Container("trainer", gpuOne, gpuOne).
+				Container(trainerContainerName, gpuOne, gpuOne).
 				Container("sidecar", cpuSmall, nil).
 				Obj()
 			Expect(k8sClient.Create(ctx, job)).To(Succeed())
@@ -567,7 +548,7 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(k8sClient.List(
 					ctx, wlList,
 					client.InNamespace(ns.Name),
-					client.MatchingLabels{"kueue.x-k8s.io/job-uid": string(job.UID)},
+					client.MatchingLabels{jobUIDLabel: string(job.UID)},
 				)).To(Succeed())
 				g.Expect(wlList.Items).To(HaveLen(1))
 				gotWL = wlList.Items[0]
@@ -670,15 +651,247 @@ var _ = Describe("Manager", Ordered, func() {
 			}).Should(Succeed())
 		})
 
+		It("should admit a CPU-only Job without creating a ComputeDomain", func(ctx SpecContext) {
+			const (
+				rfName  = kueue.ResourceFlavorReference("cpu-only-e2e")
+				acName  = kueue.AdmissionCheckReference("compute-domain-cpu-e2e")
+				cqName  = kueue.ClusterQueueReference("cpu-only-cq-e2e")
+				lqName  = "cpu-only-lq-e2e"
+				jobName = "cpu-job-e2e"
+			)
+			cpuOnly := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+
+			By("creating Kueue queueing resources with the managed AdmissionCheck")
+			rf := utiltesting.MakeResourceFlavor(string(rfName)).Obj()
+			Expect(k8sClient.Create(ctx, rf)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, rf, true)
+			})
+
+			ac := utiltesting.MakeAdmissionCheck(string(acName)).
+				ControllerName(constants.ControllerName).
+				Obj()
+			Expect(k8sClient.Create(ctx, ac)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
+			})
+
+			cq := utiltesting.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					utiltesting.MakeFlavorQuotas(rfName).
+						Resource(corev1.ResourceCPU, defaultQuotaAmount).
+						Resource(corev1.ResourceMemory, defaultMemoryQuota).
+						Resource(gpuResource, defaultQuotaAmount).
+						Obj(),
+				).
+				AdmissionCheckStrategy(kueue.AdmissionCheckStrategyRule{
+					Name:      acName,
+					OnFlavors: []kueue.ResourceFlavorReference{rfName},
+				}).
+				Obj()
+			Expect(k8sClient.Create(ctx, cq)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			})
+
+			ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-cpu-"}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+			})
+
+			lq := utiltesting.MakeLocalQueue(lqName, ns.Name).ClusterQueue(cqName).Obj()
+			Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+
+			By("waiting for AdmissionCheck and ClusterQueue to become Active")
+			Eventually(func(g Gomega) {
+				gotAC := &kueue.AdmissionCheck{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), gotAC)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(gotAC.Status.Conditions, kueue.AdmissionCheckActive)).To(BeTrue())
+
+				gotCQ := &kueue.ClusterQueue{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), gotCQ)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(gotCQ.Status.Conditions, kueue.ClusterQueueActive)).To(BeTrue())
+			}).Should(Succeed())
+
+			By("submitting a suspended CPU-only Job to the LocalQueue")
+			job := utiltesting.MakeJob(jobName, ns.Name).
+				Queue(lqName).
+				Suspend(true).
+				Container("worker", cpuOnly, nil).
+				Obj()
+			Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+			By("verifying Workload admission without PodSetUpdates and zero ComputeDomains")
+			Eventually(func(g Gomega) {
+				wlList := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(
+					ctx, wlList,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{jobUIDLabel: string(job.UID)},
+				)).To(Succeed())
+				g.Expect(wlList.Items).To(HaveLen(1))
+				gotWL := wlList.Items[0]
+				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadQuotaReserved)).To(BeTrue())
+				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeTrue())
+				g.Expect(gotWL.Status.AdmissionChecks).To(HaveLen(1))
+				g.Expect(gotWL.Status.AdmissionChecks[0].Name).To(Equal(acName))
+				g.Expect(gotWL.Status.AdmissionChecks[0].State).To(Equal(kueue.CheckStateReady))
+				g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates).To(BeEmpty())
+
+				cdList := &nvv1beta1.ComputeDomainList{}
+				g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(Succeed())
+				g.Expect(cdList.Items).To(BeEmpty())
+
+				gotJob := &batchv1.Job{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), gotJob)).To(Succeed())
+				g.Expect(gotJob.Spec.Suspend).NotTo(BeNil())
+				g.Expect(*gotJob.Spec.Suspend).To(BeFalse())
+				g.Expect(gotJob.Spec.Template.Labels).NotTo(HaveKey(constants.PodComputeDomainLabel))
+				g.Expect(gotJob.Spec.Template.Annotations).NotTo(HaveKey(constants.PodContainersAnnotation))
+			}).Should(Succeed())
+		})
+
+		It("should tear down an activated ComputeDomain when its Workload is deactivated", func(ctx SpecContext) {
+			const (
+				rfName  = kueue.ResourceFlavorReference("teardown-e2e")
+				acName  = kueue.AdmissionCheckReference("compute-domain-teardown-e2e")
+				cqName  = kueue.ClusterQueueReference("teardown-cq-e2e")
+				lqName  = "teardown-lq-e2e"
+				jobName = "teardown-job-e2e"
+			)
+			gpuOne := corev1.ResourceList{gpuResource: resource.MustParse("1")}
+
+			By("creating Kueue queueing resources with the managed AdmissionCheck")
+			rf := utiltesting.MakeResourceFlavor(string(rfName)).Obj()
+			Expect(k8sClient.Create(ctx, rf)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, rf, true)
+			})
+
+			ac := utiltesting.MakeAdmissionCheck(string(acName)).
+				ControllerName(constants.ControllerName).
+				Obj()
+			Expect(k8sClient.Create(ctx, ac)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
+			})
+
+			cq := utiltesting.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					utiltesting.MakeFlavorQuotas(rfName).
+						Resource(corev1.ResourceCPU, defaultQuotaAmount).
+						Resource(corev1.ResourceMemory, defaultMemoryQuota).
+						Resource(gpuResource, defaultQuotaAmount).
+						Obj(),
+				).
+				AdmissionCheckStrategy(kueue.AdmissionCheckStrategyRule{
+					Name:      acName,
+					OnFlavors: []kueue.ResourceFlavorReference{rfName},
+				}).
+				Obj()
+			Expect(k8sClient.Create(ctx, cq)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			})
+
+			ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-teardown-"}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+			})
+
+			lq := utiltesting.MakeLocalQueue(lqName, ns.Name).ClusterQueue(cqName).Obj()
+			Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+
+			By("waiting for AdmissionCheck and ClusterQueue to become Active")
+			Eventually(func(g Gomega) {
+				gotAC := &kueue.AdmissionCheck{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), gotAC)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(gotAC.Status.Conditions, kueue.AdmissionCheckActive)).To(BeTrue())
+
+				gotCQ := &kueue.ClusterQueue{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), gotCQ)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(gotCQ.Status.Conditions, kueue.ClusterQueueActive)).To(BeTrue())
+			}).Should(Succeed())
+
+			By("submitting a suspended GPU Job and waiting for its ComputeDomain")
+			job := utiltesting.MakeJob(jobName, ns.Name).
+				Queue(lqName).
+				Suspend(true).
+				Container("trainer", gpuOne, gpuOne).
+				Obj()
+			Expect(k8sClient.Create(ctx, job)).To(Succeed())
+
+			var gotWL kueue.Workload
+			var createdCD nvv1beta1.ComputeDomain
+			Eventually(func(g Gomega) {
+				wlList := &kueue.WorkloadList{}
+				g.Expect(k8sClient.List(
+					ctx, wlList,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{jobUIDLabel: string(job.UID)},
+				)).To(Succeed())
+				g.Expect(wlList.Items).To(HaveLen(1))
+				gotWL = wlList.Items[0]
+				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadQuotaReserved)).To(BeTrue())
+
+				cdList := &nvv1beta1.ComputeDomainList{}
+				g.Expect(k8sClient.List(
+					ctx, cdList,
+					client.InNamespace(ns.Name),
+					client.MatchingLabels{constants.WorkloadUIDLabel: string(gotWL.UID)},
+				)).To(Succeed())
+				g.Expect(cdList.Items).To(HaveLen(1))
+				createdCD = cdList.Items[0]
+			}).Should(Succeed())
+
+			By("simulating ResourceClaimTemplate creation and waiting for ComputeDomain activation")
+			rct := utiltesting.MakeResourceClaimTemplate(createdCD.Name, ns.Name).
+				ComputeDomainUID(createdCD.UID).
+				WorkloadTarget().
+				Obj()
+			Expect(k8sClient.Create(ctx, rct)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				gotCD := &nvv1beta1.ComputeDomain{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)).To(Succeed())
+				g.Expect(gotCD.Annotations).To(HaveKeyWithValue(constants.ActivatedAnnotation, Not(BeEmpty())))
+
+				latestWL := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&gotWL), latestWL)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(latestWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeTrue())
+			}).Should(Succeed())
+
+			By("deactivating the Workload so Kueue evicts it")
+			Eventually(func(g Gomega) {
+				current := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&gotWL), current)).To(Succeed())
+				current.Spec.Active = new(false)
+				g.Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			}).Should(Succeed())
+
+			By("verifying CleanupReconciler deletes the ComputeDomain while the evicted Workload remains")
+			Eventually(func(g Gomega) {
+				latestWL := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&gotWL), latestWL)).To(Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(latestWL.Status.Conditions, kueue.WorkloadEvicted)).To(BeTrue())
+
+				gotCD := &nvv1beta1.ComputeDomain{}
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+					"expected ComputeDomain %s to be deleted after Workload eviction, got err=%v", createdCD.Name, err)
+			}).Should(Succeed())
+		})
+
 		It("should keep duplicate managed AdmissionChecks Pending and emit a Warning for a Job", func(ctx SpecContext) {
 			const (
-				rfName      = kueue.ResourceFlavorReference("gb200-dup-e2e")
-				acName1     = kueue.AdmissionCheckReference("compute-domain-dup-1-e2e")
-				acName2     = kueue.AdmissionCheckReference("compute-domain-dup-2-e2e")
-				cqName      = kueue.ClusterQueueReference("gb200-dup-cq-e2e")
-				lqName      = "gb200-dup-lq-e2e"
-				jobName     = "dup-job-e2e"
-				gpuResource = corev1.ResourceName("nvidia.com/gpu")
+				rfName  = kueue.ResourceFlavorReference("gb200-dup-e2e")
+				acName1 = kueue.AdmissionCheckReference("compute-domain-dup-1-e2e")
+				acName2 = kueue.AdmissionCheckReference("compute-domain-dup-2-e2e")
+				cqName  = kueue.ClusterQueueReference("gb200-dup-cq-e2e")
+				lqName  = "gb200-dup-lq-e2e"
+				jobName = "dup-job-e2e"
 			)
 			gpuOne := corev1.ResourceList{gpuResource: resource.MustParse("1")}
 
@@ -708,9 +921,9 @@ var _ = Describe("Manager", Ordered, func() {
 			cq := utiltesting.MakeClusterQueue(string(cqName)).
 				ResourceGroup(
 					utiltesting.MakeFlavorQuotas(rfName).
-						Resource(corev1.ResourceCPU, "8").
-						Resource(corev1.ResourceMemory, "8Gi").
-						Resource(gpuResource, "8").
+						Resource(corev1.ResourceCPU, defaultQuotaAmount).
+						Resource(corev1.ResourceMemory, defaultMemoryQuota).
+						Resource(gpuResource, defaultQuotaAmount).
 						Obj(),
 				).
 				AdmissionCheckStrategy(
@@ -764,7 +977,7 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(k8sClient.List(
 					ctx, wlList,
 					client.InNamespace(ns.Name),
-					client.MatchingLabels{"kueue.x-k8s.io/job-uid": string(job.UID)},
+					client.MatchingLabels{jobUIDLabel: string(job.UID)},
 				)).To(Succeed())
 				g.Expect(wlList.Items).To(HaveLen(1))
 				gotWL := wlList.Items[0]
@@ -797,45 +1010,47 @@ var _ = Describe("Manager", Ordered, func() {
 	})
 })
 
-// serviceAccountToken returns a token for the specified service account in the given namespace.
-// It uses the Kubernetes TokenRequest API to generate a token by directly sending a request
-// and parsing the resulting token from the API response.
-func serviceAccountToken() (string, error) {
-	const tokenRequestRawString = `{
-		"apiVersion": "authentication.k8s.io/v1",
-		"kind": "TokenRequest"
-	}`
-
-	By("creating temporary file to store the token request")
-	secretName := fmt.Sprintf("%s-token-request", serviceAccountName)
-	tokenRequestFile := filepath.Join("/tmp", secretName)
-	err := os.WriteFile(tokenRequestFile, []byte(tokenRequestRawString), os.FileMode(0o644))
-	if err != nil {
-		return "", err
+func getControllerPod(ctx context.Context) (*corev1.Pod, error) {
+	pods := &corev1.PodList{}
+	if err := k8sClient.List(
+		ctx,
+		pods,
+		client.InNamespace(namespace),
+		client.MatchingLabels{"control-plane": "controller-manager"},
+	); err != nil {
+		return nil, fmt.Errorf("listing controller-manager pods: %w", err)
 	}
+	var matching []*corev1.Pod
+	var names []string
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp.IsZero() {
+			matching = append(matching, pod)
+			names = append(names, pod.Name)
+		}
+	}
+	if len(matching) != 1 {
+		return nil, fmt.Errorf("expected 1 running controller-manager pod, found %d: %v", len(matching), names)
+	}
+	return matching[0], nil
+}
 
-	var out string
-	verifyTokenCreation := func(g Gomega) {
-		By("executing kubectl command to create the token")
-		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
-			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
-			namespace,
+// serviceAccountToken requests a bound token for the controller ServiceAccount via the TokenRequest API.
+func serviceAccountToken(ctx context.Context) string {
+	var token string
+	Eventually(func(g Gomega) {
+		tr, err := k8sClientset.CoreV1().ServiceAccounts(namespace).CreateToken(
+			ctx,
 			serviceAccountName,
-		), "-f", tokenRequestFile)
-
-		output, err := cmd.CombinedOutput()
+			&authenticationv1.TokenRequest{},
+			metav1.CreateOptions{},
+		)
 		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(tr.Status.Token).NotTo(BeEmpty())
+		token = tr.Status.Token
+	}).WithContext(ctx).Should(Succeed())
 
-		By("parsing the JSON output to extract the token")
-		var token tokenRequest
-		err = json.Unmarshal(output, &token)
-		g.Expect(err).NotTo(HaveOccurred())
-
-		out = token.Status.Token
-	}
-	Eventually(verifyTokenCreation).Should(Succeed())
-
-	return out, err
+	return token
 }
 
 // getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
@@ -843,12 +1058,4 @@ func getMetricsOutput() (string, error) {
 	By("getting the curl-metrics logs")
 	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
 	return utils.Run(cmd)
-}
-
-// tokenRequest is a simplified representation of the Kubernetes TokenRequest API response,
-// containing only the token field that we need to extract.
-type tokenRequest struct {
-	Status struct {
-		Token string `json:"token"`
-	} `json:"status"`
 }

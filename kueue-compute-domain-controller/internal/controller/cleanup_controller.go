@@ -80,7 +80,7 @@ func NewCleanupReconciler(c client.Client, recorder events.EventRecorder, opts .
 	return r
 }
 
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list;watch
 
 // Reconcile evaluates stale and teardown rules for a managed ComputeDomain.
 func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
