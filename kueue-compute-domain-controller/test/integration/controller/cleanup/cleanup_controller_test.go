@@ -314,14 +314,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 
-		pod := &corev1.Pod{
-			Name:      "worker-stuck",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-stuck", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
@@ -491,14 +488,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 
-		pod := &corev1.Pod{
-			Name:      "worker-deleted",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-deleted", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
@@ -759,14 +753,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 		activatedRV := wlUpdate.ResourceVersion
 
-		pod := &corev1.Pod{
-			Name:      "worker-recover",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-recover", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())

@@ -91,19 +91,22 @@ func stripWorkload(obj any) (any, error) {
 	if !ok {
 		return obj, nil
 	}
-	strippedPodSets := make([]kueue.PodSet, 0, len(wl.Spec.PodSets))
-	for i := range wl.Spec.PodSets {
-		ps := &wl.Spec.PodSets[i]
-		strippedPodSets = append(strippedPodSets, kueue.PodSet{
-			Name:  ps.Name,
-			Count: ps.Count,
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					InitContainers: stripContainersForResources(ps.Template.Spec.InitContainers),
-					Containers:     stripContainersForResources(ps.Template.Spec.Containers),
+	var strippedPodSets []kueue.PodSet
+	if len(wl.Spec.PodSets) > 0 {
+		strippedPodSets = make([]kueue.PodSet, 0, len(wl.Spec.PodSets))
+		for i := range wl.Spec.PodSets {
+			ps := &wl.Spec.PodSets[i]
+			strippedPodSets = append(strippedPodSets, kueue.PodSet{
+				Name:  ps.Name,
+				Count: ps.Count,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						InitContainers: stripContainersForResources(ps.Template.Spec.InitContainers),
+						Containers:     stripContainersForResources(ps.Template.Spec.Containers),
+					},
 				},
-			},
-		})
+			})
+		}
 	}
 	wl.Spec = kueue.WorkloadSpec{
 		PodSets: strippedPodSets,

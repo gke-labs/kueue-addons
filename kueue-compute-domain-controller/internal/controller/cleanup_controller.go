@@ -260,7 +260,7 @@ func (r *CleanupReconciler) findManagedAdmissionCheck(
 	var matched *kueue.AdmissionCheckState
 	for _, owned := range ownedChecks {
 		state := &owned.state
-		if admissionCheckNamesComputeDomain(state, cdName) {
+		if isReadyCheckForComputeDomain(state, cdName) {
 			return state, nil
 		}
 		if matched == nil {
@@ -270,7 +270,7 @@ func (r *CleanupReconciler) findManagedAdmissionCheck(
 	return matched, nil
 }
 
-func admissionCheckNamesComputeDomain(check *kueue.AdmissionCheckState, cdName string) bool {
+func isReadyCheckForComputeDomain(check *kueue.AdmissionCheckState, cdName string) bool {
 	return check.State == kueue.CheckStateReady && slices.ContainsFunc(check.PodSetUpdates, func(psu kueue.PodSetUpdate) bool {
 		return psu.Labels[constants.PodComputeDomainLabel] == cdName
 	})
@@ -411,7 +411,7 @@ func isComputeDomainStale(cd *nvv1beta1.ComputeDomain, wl *kueue.Workload, check
 
 	// The AdmissionCheck is Ready, and its PodSetUpdates do not name cd.
 	if check.State == kueue.CheckStateReady {
-		return !admissionCheckNamesComputeDomain(check, cd.Name)
+		return !isReadyCheckForComputeDomain(check, cd.Name)
 	}
 
 	// The AdmissionCheck is not Ready. An activated cd is stale unless it was

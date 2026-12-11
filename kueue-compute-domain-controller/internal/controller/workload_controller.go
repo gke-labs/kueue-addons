@@ -764,10 +764,13 @@ func workloadPredicate() predicate.TypedPredicate[*kueue.Workload] {
 func computeDomainPredicate() predicate.TypedPredicate[*nvv1beta1.ComputeDomain] {
 	return predicate.TypedFuncs[*nvv1beta1.ComputeDomain]{
 		CreateFunc: func(e event.TypedCreateEvent[*nvv1beta1.ComputeDomain]) bool {
-			return e.Object.Labels[constants.WorkloadUIDLabel] != ""
+			return e.Object != nil && e.Object.Labels[constants.WorkloadUIDLabel] != ""
 		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*nvv1beta1.ComputeDomain]) bool {
 			oldCD, newCD := e.ObjectOld, e.ObjectNew
+			if oldCD == nil || newCD == nil {
+				return false
+			}
 			if oldCD.Labels[constants.WorkloadUIDLabel] == "" && newCD.Labels[constants.WorkloadUIDLabel] == "" {
 				return false
 			}
@@ -782,7 +785,7 @@ func computeDomainPredicate() predicate.TypedPredicate[*nvv1beta1.ComputeDomain]
 				oldCD.Labels[constants.WorkloadUIDLabel] != newCD.Labels[constants.WorkloadUIDLabel]
 		},
 		DeleteFunc: func(e event.TypedDeleteEvent[*nvv1beta1.ComputeDomain]) bool {
-			return e.Object.Labels[constants.WorkloadUIDLabel] != ""
+			return e.Object != nil && e.Object.Labels[constants.WorkloadUIDLabel] != ""
 		},
 		GenericFunc: func(event.TypedGenericEvent[*nvv1beta1.ComputeDomain]) bool {
 			return false
@@ -792,7 +795,8 @@ func computeDomainPredicate() predicate.TypedPredicate[*nvv1beta1.ComputeDomain]
 
 func resourceClaimTemplatePredicate() predicate.TypedPredicate[*resourcev1.ResourceClaimTemplate] {
 	isRelevant := func(rct *resourcev1.ResourceClaimTemplate) bool {
-		return rct.DeletionTimestamp.IsZero() &&
+		return rct != nil &&
+			rct.DeletionTimestamp.IsZero() &&
 			rct.Labels[constants.DriverComputeDomainLabel] != "" &&
 			rct.Labels[constants.DriverComputeDomainTargetLabel] == constants.DriverComputeDomainTargetWorkload
 	}
@@ -801,6 +805,9 @@ func resourceClaimTemplatePredicate() predicate.TypedPredicate[*resourcev1.Resou
 			return isRelevant(e.Object)
 		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*resourcev1.ResourceClaimTemplate]) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
 			oldRelevant := isRelevant(e.ObjectOld)
 			if !isRelevant(e.ObjectNew) {
 				// Wake up immediately when an active relevant template enters deletion so

@@ -82,7 +82,6 @@ func (r *AdmissionCheckReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Reason:             conditionReasonActive,
 		Message:            conditionMessageActive,
 		ObservedGeneration: ac.Generation,
-		LastTransitionTime: metav1.Now(),
 	}
 	if ac.Spec.Parameters != nil {
 		newCondition.Status = metav1.ConditionFalse
