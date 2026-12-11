@@ -121,10 +121,10 @@ var _ = Describe("Manager", Ordered, func() {
 			return
 		}
 
-		podName, podErr := getControllerPodName(ctx)
+		pod, podErr := getControllerPod(ctx)
 		if podErr == nil {
 			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", podName, "-n", namespace)
+			cmd := exec.Command("kubectl", "logs", pod.Name, "-n", namespace)
 			if controllerLogs, err := utils.Run(cmd); err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
 			} else {
@@ -132,7 +132,7 @@ var _ = Describe("Manager", Ordered, func() {
 			}
 
 			By("Fetching controller manager pod description")
-			cmd = exec.Command("kubectl", "describe", "pod", podName, "-n", namespace)
+			cmd = exec.Command("kubectl", "describe", "pod", pod.Name, "-n", namespace)
 			if podDescription, err := utils.Run(cmd); err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Pod description:\n%s\n", podDescription)
 			} else {
@@ -179,12 +179,9 @@ var _ = Describe("Manager", Ordered, func() {
 		It("should run successfully", func(ctx SpecContext) {
 			By("validating that the controller-manager pod is running as expected")
 			verifyControllerUp := func(g Gomega) {
-				podName, err := getControllerPodName(ctx)
+				pod, err := getControllerPod(ctx)
 				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod")
-				g.Expect(podName).To(ContainSubstring("controller-manager"))
-
-				pod := &corev1.Pod{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: podName}, pod)).To(Succeed())
+				g.Expect(pod.Name).To(ContainSubstring("controller-manager"))
 				g.Expect(pod.Status.Phase).To(Equal(corev1.PodRunning), "Incorrect controller-manager pod status")
 			}
 			Eventually(verifyControllerUp).Should(Succeed())
@@ -214,13 +211,10 @@ var _ = Describe("Manager", Ordered, func() {
 			var podName string
 			By("ensuring the controller pod is ready")
 			verifyControllerPodReady := func(g Gomega) {
-				var podErr error
-				podName, podErr = getControllerPodName(ctx)
+				pod, podErr := getControllerPod(ctx)
 				g.Expect(podErr).NotTo(HaveOccurred())
-
-				pod := &corev1.Pod{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: podName}, pod)).To(Succeed())
 				g.Expect(isPodReady(pod)).To(BeTrue(), "Controller pod not ready")
+				podName = pod.Name
 			}
 			Eventually(verifyControllerPodReady, 3*time.Minute, time.Second).Should(Succeed())
 
@@ -239,7 +233,7 @@ var _ = Describe("Manager", Ordered, func() {
 			By("creating the curl-metrics pod to access the metrics endpoint")
 			curlCmd := fmt.Sprintf(
 				"for i in $(seq 1 30); do "+
-					"curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics "+
+					"curl -f -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics "+
 					"&& exit 0 || sleep 2; done; exit 1",
 				token,
 				metricsServiceName,
@@ -1016,7 +1010,7 @@ var _ = Describe("Manager", Ordered, func() {
 	})
 })
 
-func getControllerPodName(ctx context.Context) (string, error) {
+func getControllerPod(ctx context.Context) (*corev1.Pod, error) {
 	pods := &corev1.PodList{}
 	if err := k8sClient.List(
 		ctx,
@@ -1024,19 +1018,21 @@ func getControllerPodName(ctx context.Context) (string, error) {
 		client.InNamespace(namespace),
 		client.MatchingLabels{"control-plane": "controller-manager"},
 	); err != nil {
-		return "", fmt.Errorf("listing controller-manager pods: %w", err)
+		return nil, fmt.Errorf("listing controller-manager pods: %w", err)
 	}
+	var matching []*corev1.Pod
 	var names []string
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.DeletionTimestamp.IsZero() {
+			matching = append(matching, pod)
 			names = append(names, pod.Name)
 		}
 	}
-	if len(names) != 1 {
-		return "", fmt.Errorf("expected 1 running controller-manager pod, found %d: %v", len(names), names)
+	if len(matching) != 1 {
+		return nil, fmt.Errorf("expected 1 running controller-manager pod, found %d: %v", len(matching), names)
 	}
-	return names[0], nil
+	return matching[0], nil
 }
 
 // serviceAccountToken requests a bound token for the controller ServiceAccount via the TokenRequest API.
