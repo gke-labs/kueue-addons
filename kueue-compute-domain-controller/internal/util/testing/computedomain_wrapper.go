@@ -92,13 +92,18 @@ func (w *ComputeDomainWrapper) Finalizers(finalizers ...string) *ComputeDomainWr
 	return w
 }
 
-// WorkloadUID sets the managed workload-uid label.
-func (w *ComputeDomainWrapper) WorkloadUID(uid types.UID) *ComputeDomainWrapper {
+// Label sets a metadata label on the ComputeDomain.
+func (w *ComputeDomainWrapper) Label(key, value string) *ComputeDomainWrapper {
 	if w.Labels == nil {
 		w.Labels = make(map[string]string, 1)
 	}
-	w.Labels[constants.WorkloadUIDLabel] = string(uid)
+	w.Labels[key] = value
 	return w
+}
+
+// WorkloadUID sets the managed workload-uid label.
+func (w *ComputeDomainWrapper) WorkloadUID(uid types.UID) *ComputeDomainWrapper {
+	return w.Label(constants.WorkloadUIDLabel, string(uid))
 }
 
 // Annotation sets a metadata annotation on the ComputeDomain.

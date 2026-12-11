@@ -17,8 +17,9 @@ limitations under the License.
 package constants
 
 const (
-	// ControllerName identifies this AdmissionCheck controller in AdmissionCheck.spec.controllerName
-	// and is used as the Server-Side Apply field manager name.
+	// ControllerName identifies this AdmissionCheck controller in AdmissionCheck.spec.controllerName,
+	// is used as the SSA field manager for AdmissionCheck status writes, and serves as the prefix for
+	// per-check SSA field managers on Workload status updates.
 	ControllerName = "kueue-addons.gke.io/compute-domain"
 
 	keyPrefix = "compute-domain.kueue-addons.gke.io"

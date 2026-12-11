@@ -82,6 +82,13 @@ func TestActiveCollector(t *testing.T) {
 			},
 			wantSamples: map[string]float64{roletracker.RoleStandalone: 1},
 		},
+		"ComputeDomain with an empty workload-uid label is not counted": {
+			objects: []client.Object{
+				utiltesting.MakeComputeDomain("managed", "ns-1").WorkloadUID("wl-a").Obj(),
+				utiltesting.MakeComputeDomain("empty-uid", "ns-1").WorkloadUID("").Obj(),
+			},
+			wantSamples: map[string]float64{roletracker.RoleStandalone: 1},
+		},
 		"ComputeDomain that is being deleted is not counted": {
 			objects: []client.Object{
 				utiltesting.MakeComputeDomain("active", "ns-1").WorkloadUID("wl-a").Obj(),

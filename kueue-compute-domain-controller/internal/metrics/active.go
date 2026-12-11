@@ -81,7 +81,7 @@ func (c *activeCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	active := 0
 	for i := range cds.Items {
-		if cds.Items[i].DeletionTimestamp.IsZero() {
+		if cds.Items[i].Labels[constants.WorkloadUIDLabel] != "" && cds.Items[i].DeletionTimestamp.IsZero() {
 			active++
 		}
 	}

@@ -1,72 +1,51 @@
 # kueue-compute-domain-controller
 
-An experimental [Kueue](https://github.com/kubernetes-sigs/kueue) admission check controller for managing GPU compute domains for multi-node AI workloads on Kubernetes.
+An experimental [Kueue](https://github.com/kubernetes-sigs/kueue) `AdmissionCheck` controller that manages NVIDIA DRA [`ComputeDomain`](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu) objects for multi-node GPU workloads on Kubernetes.
 
-## Description
+## Overview
 
-`kueue-compute-domain-controller` integrates Kueue workload admission with compute domain lifecycle management, creating and cleaning up compute domains in workload namespaces as workloads are admitted, evicted, or completed.
+When a Kueue `ClusterQueue` attaches an `AdmissionCheck` handled by `kueue-addons.gke.io/compute-domain`, `kueue-compute-domain-controller` runs three controllers and a Pod mutating webhook:
 
-## Getting Started
+- **AdmissionCheck controller:** Sets `Active=True` on managed `AdmissionCheck` objects when `spec.parameters` is unset, or `Active=False` (`ParametersNotSupported`) when parameters are provided.
+- **Workload controller:** For reserved `Workload`s that request a configured extended resource (default `nvidia.com/gpu`), creates a per-attempt `ComputeDomain`, waits for the NVIDIA DRA driver to create the workload `ResourceClaimTemplate`, activates the `ComputeDomain`, injects `compute-domain.kueue-addons.gke.io/name` and `compute-domain.kueue-addons.gke.io/containers` into `PodSetUpdates`, and marks the check `Ready`. CPU-only workloads pass with empty `PodSetUpdates` and no `ComputeDomain`.
+- **Cleanup controller:** Deletes stale or superseded `ComputeDomain` objects when their owner `Workload` finishes, is evicted, is deleted, or stops referencing the check, waiting up to `--teardown-timeout` for labeled active Pods to terminate.
+- **Pod webhook:** Injects a `ResourceClaimTemplate` claim and container `resources.claims` entries into new Pods carrying `compute-domain.kueue-addons.gke.io/name`, and rejects malformed ComputeDomain Pod metadata.
 
-### Prerequisites
-- go version v1.27.0+
-- docker version 17.03+.
-- kubectl version v1.11.3+.
-- Access to a Kubernetes v1.11.3+ cluster.
+## Prerequisites
 
-### To Deploy on the cluster
-**Build and push your image to the location specified by `IMG`:**
+- Go `v1.27+` (for local builds and tests)
+- Access to a Kubernetes cluster with:
+  - Dynamic Resource Allocation (`resource.k8s.io/v1` `ResourceClaimTemplate`)
+  - [Kueue](https://github.com/kubernetes-sigs/kueue) (`v1beta2` CRDs and controller)
+  - NVIDIA DRA GPU driver `ComputeDomain` CRD (`computedomains.resource.nvidia.com`)
+- Docker (or compatible `CONTAINER_TOOL`) and [Kind](https://kind.sigs.k8s.io/) (for container builds and E2E tests)
 
-```sh
-make docker-build docker-push IMG=<some-registry>/kueue-compute-domain:tag
+## Configuration
+
+### Controller Flags
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--managed-resources` | `nvidia.com/gpu` | Comma-separated list of 1 to 8 extended resource names whose PodSets and containers receive ComputeDomain metadata. |
+| `--teardown-timeout` | `5m` | Maximum wait (`0s` to `1h`) for active labeled Pods to stop before deleting a stale `ComputeDomain`; `0s` deletes immediately. |
+| `--cleanup-resync-period` | `10m` | Periodic resync interval (`1m` to `24h`) for managed `ComputeDomain` objects. |
+| `--leader-elect` | `false` | Enable leader election (`true` in the default deployment manifests). |
+| `--metrics-bind-address` | `0` | Metrics bind address (`:8443` in `config/default`, `0` disables metrics). |
+| `--health-probe-bind-address` | `:8081` | Health and readiness probe bind address (`/healthz`, `/readyz`). |
+| `--zap-devel` | `false` | Enable development console logging instead of production JSON logging. |
+
+### Example `AdmissionCheck`
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: AdmissionCheck
+metadata:
+  name: compute-domain
+spec:
+  controllerName: kueue-addons.gke.io/compute-domain
 ```
 
-**NOTE:** This image ought to be published in the personal registry you specified.
-And it is required to have access to pull the image from the working environment.
-Make sure you have the proper permission to the registry if the above commands don’t work.
-
-**Install the CRDs into the cluster:**
-
-```sh
-make install
-```
-
-**Deploy the Manager to the cluster with the image specified by `IMG`:**
-
-```sh
-make deploy IMG=<some-registry>/kueue-compute-domain:tag
-```
-
-> **NOTE**: If you encounter RBAC errors, you may need to grant yourself cluster-admin
-privileges or be logged in as admin.
-
-**Create instances of your solution**
-You can apply the samples (examples) from the config/sample:
-
-```sh
-kubectl apply -k config/samples/
-```
-
->**NOTE**: Ensure that the samples has default values to test it out.
-
-### To Uninstall
-**Delete the instances (CRs) from the cluster:**
-
-```sh
-kubectl delete -k config/samples/
-```
-
-**Delete the APIs(CRDs) from the cluster:**
-
-```sh
-make uninstall
-```
-
-**UnDeploy the controller from the cluster:**
-
-```sh
-make undeploy
-```
+Attach `compute-domain` to a `ClusterQueue` via `spec.admissionChecksStrategy`.
 
 ## Webhook and certificates
 
@@ -97,7 +76,7 @@ There are two certificate modes:
 ## Metrics
 
 The controller serves the metrics below on the controller-runtime metrics endpoint (`--metrics-bind-address`), next to the built-in controller-runtime metrics.
-To scrape them with the Prometheus Operator, uncomment the `[PROMETHEUS]` sections in `config/default/kustomization.yaml`. They add the ServiceMonitor from `config/prometheus`.
+To scrape them with the Prometheus Operator, uncomment the `[PROMETHEUS]` section in `config/default/kustomization.yaml`. It adds the ServiceMonitor from `config/prometheus`.
 
 | Metric name | Type | Description | Labels |
 | --- | --- | --- | --- |
@@ -115,74 +94,45 @@ Alert recommendations (adjust the thresholds to your cluster):
 - Create requests fail: `sum(rate(computedomain_controller_computedomains_created_total{result="error"}[15m])) / sum(rate(computedomain_controller_computedomains_created_total[15m])) > 0.1`. Use the same query with `computedomain_controller_computedomains_deleted_total` for delete requests.
 - The admission check is slow: `histogram_quantile(0.95, sum by (le) (rate(computedomain_controller_admission_check_wait_time_seconds_bucket[30m]))) > 80`.
 
-The controller records these Events on the Workload: `ComputeDomainCreated`, `ComputeDomainDeleted`, `ComputeDomainCreateFailed`, `ComputeDomainDeleteFailed`, `ComputeDomainTeardownTimeout`, `DuplicateAdmissionChecks`, `ClaimTemplateNotReady`.
+The controller records these Events on the Workload (or on the ComputeDomain for `ComputeDomainTeardownTimeout` when the Workload is gone): `ComputeDomainCreated`, `ComputeDomainDeleted`, `ComputeDomainCreateFailed`, `ComputeDomainDeleteFailed`, `ComputeDomainTeardownTimeout`, `DuplicateAdmissionChecks`, `ClaimTemplateNotReady`.
 
-## Project Distribution
+## Deployment
 
-Following the options to release and provide this solution to the users.
+By default, `config/default` deploys the controller into the dedicated `kueue-compute-domain-system` namespace with `restricted` Pod Security Standards (`enforce`, `audit`, `warn`).
 
-### By providing a bundle with all YAML files
-
-1. Build the installer for the image built and published in the registry:
+Build and push the image, then deploy using Kustomize:
 
 ```sh
-make build-installer IMG=<some-registry>/kueue-compute-domain:tag
+make docker-build docker-push IMG=<registry>/kueue-compute-domain:<tag>
+make deploy IMG=<registry>/kueue-compute-domain:<tag>
 ```
 
-**NOTE:** The makefile target mentioned above generates an 'install.yaml'
-file in the dist directory. This file contains all the resources built
-with Kustomize, which are necessary to install this project without its
-dependencies.
-
-2. Using the installer
-
-Users can just run 'kubectl apply -f <URL for YAML BUNDLE>' to install
-the project, i.e.:
+To generate a standalone multi-document manifest (`dist/install.yaml`) without modifying tracked files:
 
 ```sh
-kubectl apply -f https://raw.githubusercontent.com/gke-labs/kueue-addons/<tag or branch>/kueue-compute-domain-controller/dist/install.yaml
+make build-installer IMG=<registry>/kueue-compute-domain:<tag>
+kubectl apply -f dist/install.yaml
 ```
 
-### By providing a Helm Chart
-
-1. Build the chart using the optional helm plugin
+To remove the controller deployment and RBAC:
 
 ```sh
-kubebuilder edit --plugins=helm/v2-alpha
+make undeploy
 ```
 
-2. See that a chart was generated under 'dist/chart', and users
-can obtain this solution from there.
+## Development and Testing
 
-**NOTE:** If you change the project, you need to update the Helm Chart
-using the same command above to sync the latest changes. Furthermore,
-if you create webhooks, you need to use the above command with
-the '--force' flag and manually ensure that any custom configuration
-previously added to 'dist/chart/values.yaml' or 'dist/chart/manager/manager.yaml'
-is manually re-applied afterwards.
+```sh
+make lint-config && make lint   # Run golangci-lint configuration and code checks
+make test                       # Run unit tests (generates cover.out)
+make test-integration           # Run envtest integration suites (cleanup, combined, workload, webhook)
+make test-e2e                   # Create Kind cluster, install Kueue + ComputeDomain CRD, run E2E, and tear down
+```
 
 ## Contributing
 
-See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for details on how to contribute.
-
-**NOTE:** Run `make help` for more information on all potential `make` targets
-
-More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)
+See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for details on how to contribute and `make help` for additional targets.
 
 ## License
 
-Copyright 2026 Google LLC
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
-
+Copyright 2026 Google LLC. Licensed under the Apache License, Version 2.0; see [`LICENSE`](../LICENSE).

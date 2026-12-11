@@ -291,14 +291,11 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("creating a Running labeled Pod for cd1 and waiting for the manager cache to sync")
-		pod := &corev1.Pod{
-			Name:      "worker-handoff",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cd1.Name},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: combinedContainerName, Image: combinedPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-handoff", ns.Name).
+			Label(constants.PodComputeDomainLabel, cd1.Name).
+			Container(combinedContainerName).
+			Image(combinedPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
@@ -397,5 +394,50 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			})
 			g.Expect(hasTimeoutEvent).To(gomega.BeFalse())
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("immediately cleans up ComputeDomain when managed AdmissionCheck is deleted", func(ctx ginkgo.SpecContext) {
+		now := time.Now().UTC()
+
+		wl := utiltesting.MakeWorkload("wl-ac-deleted", ns.Name).
+			PodSets(utiltesting.MakePodSet(combinedWorkersPodSet, 1).Container(combinedContainerName, gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		wlUpdate := utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(combinedClusterQueue).PodSet(combinedWorkersPodSet, 1).Obj(), now).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
+
+		var cd nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			cd = cdList.Items[0]
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		rct := utiltesting.MakeResourceClaimTemplate(cd.Name, ns.Name).
+			ComputeDomainUID(cd.UID).
+			WorkloadTarget().
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("deleting the AdmissionCheck triggers CleanupReconciler immediately via watch")
+		ac := &kueue.AdmissionCheck{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: string(acName)}, ac)).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Delete(ctx, ac)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd), &nvv1beta1.ComputeDomain{})
+			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 	})
 })

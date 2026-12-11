@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,13 +30,19 @@ import (
 
 // StatusApplyRecorder intercepts fake client write verbs to enforce SSA-only status writes
 // and capture the typed ApplyConfiguration payload for assertions.
+// Fields are protected by mu during interceptor callbacks; tests only read them after all
+// synchronous Reconcile calls return (async callers would need locked accessors).
 type StatusApplyRecorder[T runtime.ApplyConfiguration] struct {
+	mu                sync.Mutex
 	ApplyErr          error
 	OnApply           func(T)
 	ApplyCount        int
 	FieldOwner        string
+	FieldOwners       []string
 	Force             bool
+	Forces            []bool
 	LastApplied       T
+	Applied           []T
 	UnexpectedWriteOp string
 }
 
@@ -49,7 +56,9 @@ func (r *StatusApplyRecorder[T]) InterceptorFuncs() interceptor.Funcs {
 			_ client.Object,
 			_ ...client.UpdateOption,
 		) error {
+			r.mu.Lock()
 			r.UnexpectedWriteOp = "Update"
+			r.mu.Unlock()
 			return errors.New("unexpected Update call")
 		},
 		SubResourceUpdate: func(
@@ -59,7 +68,9 @@ func (r *StatusApplyRecorder[T]) InterceptorFuncs() interceptor.Funcs {
 			_ client.Object,
 			_ ...client.SubResourceUpdateOption,
 		) error {
+			r.mu.Lock()
 			r.UnexpectedWriteOp = "SubResourceUpdate"
+			r.mu.Unlock()
 			return errors.New("unexpected SubResourceUpdate call")
 		},
 		SubResourcePatch: func(
@@ -70,7 +81,9 @@ func (r *StatusApplyRecorder[T]) InterceptorFuncs() interceptor.Funcs {
 			_ client.Patch,
 			_ ...client.SubResourcePatchOption,
 		) error {
+			r.mu.Lock()
 			r.UnexpectedWriteOp = "SubResourcePatch"
+			r.mu.Unlock()
 			return errors.New("unexpected SubResourcePatch call")
 		},
 		SubResourceApply: func(
@@ -81,18 +94,19 @@ func (r *StatusApplyRecorder[T]) InterceptorFuncs() interceptor.Funcs {
 			opts ...client.SubResourceApplyOption,
 		) error {
 			if subResourceName != "status" {
+				r.mu.Lock()
 				r.UnexpectedWriteOp = fmt.Sprintf("SubResourceApply(%s)", subResourceName)
+				r.mu.Unlock()
 				return fmt.Errorf("unexpected SubResourceApply on subresource %q", subResourceName)
 			}
 			typed, ok := obj.(T)
 			if !ok {
+				r.mu.Lock()
 				r.UnexpectedWriteOp = fmt.Sprintf("SubResourceApply(%T)", obj)
+				r.mu.Unlock()
 				return fmt.Errorf("unexpected ApplyConfiguration type %T", obj)
 			}
-			r.ApplyCount++
 			applyOpts := (&client.SubResourceApplyOptions{}).ApplyOpts(opts)
-			r.FieldOwner = applyOpts.FieldManager
-			r.Force = applyOpts.Force != nil && *applyOpts.Force
 			// Snapshot the outgoing ApplyConfiguration before fake.Client.Apply mutates
 			// the pointer in-place with the server response (spec and bumped resourceVersion).
 			data, err := json.Marshal(typed)
@@ -103,12 +117,25 @@ func (r *StatusApplyRecorder[T]) InterceptorFuncs() interceptor.Funcs {
 			if err := json.Unmarshal(data, &snapshot); err != nil {
 				return fmt.Errorf("unmarshaling ApplyConfiguration snapshot: %w", err)
 			}
+
+			r.mu.Lock()
+			r.ApplyCount++
+			r.FieldOwner = applyOpts.FieldManager
+			r.FieldOwners = append(r.FieldOwners, applyOpts.FieldManager)
+			force := applyOpts.Force != nil && *applyOpts.Force
+			r.Force = force
+			r.Forces = append(r.Forces, force)
 			r.LastApplied = snapshot
-			if r.OnApply != nil {
-				r.OnApply(snapshot)
+			r.Applied = append(r.Applied, snapshot)
+			onApply := r.OnApply
+			applyErr := r.ApplyErr
+			r.mu.Unlock()
+
+			if onApply != nil {
+				onApply(snapshot)
 			}
-			if r.ApplyErr != nil {
-				return r.ApplyErr
+			if applyErr != nil {
+				return applyErr
 			}
 			return c.SubResource(subResourceName).Apply(ctx, obj, opts...)
 		},

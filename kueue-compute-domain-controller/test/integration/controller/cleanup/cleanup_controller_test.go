@@ -84,12 +84,6 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		ns = &corev1.Namespace{GenerateName: "cleanup-test-"}
 		gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
-			inNS := client.InNamespace(ns.Name)
-			gomega.Expect(k8sClient.DeleteAllOf(ctx, &nvv1beta1.ComputeDomain{}, inNS)).To(gomega.Succeed())
-			gomega.Expect(k8sClient.DeleteAllOf(ctx, &kueue.Workload{}, inNS)).To(gomega.Succeed())
-			gomega.Expect(
-				k8sClient.DeleteAllOf(ctx, &corev1.Pod{}, inNS, client.GracePeriodSeconds(0)),
-			).To(gomega.Succeed())
 			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ns))).To(gomega.Succeed())
 		})
 
@@ -100,6 +94,27 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		gomega.Expect(k8sClient.Create(ctx, ac)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
 			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ac))).To(gomega.Succeed())
+		})
+
+		// Registered last so LIFO cleanup removes namespaced objects before deleting ac,
+		// preventing async AdmissionCheck-delete reconciles from leaking into the next spec's metrics.
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			inNS := client.InNamespace(ns.Name)
+			gomega.Expect(k8sClient.DeleteAllOf(ctx, &nvv1beta1.ComputeDomain{}, inNS)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				var cdList nvv1beta1.ComputeDomainList
+				g.Expect(mgrClient.List(ctx, &cdList, inNS)).To(gomega.Succeed())
+				g.Expect(cdList.Items).To(gomega.BeEmpty())
+			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+			gomega.Expect(k8sClient.DeleteAllOf(ctx, &kueue.Workload{}, inNS)).To(gomega.Succeed())
+			gomega.Expect(
+				k8sClient.DeleteAllOf(ctx, &corev1.Pod{}, inNS, client.GracePeriodSeconds(0)),
+			).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				var wlList kueue.WorkloadList
+				g.Expect(mgrClient.List(ctx, &wlList, inNS)).To(gomega.Succeed())
+				g.Expect(wlList.Items).To(gomega.BeEmpty())
+			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 		})
 
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -252,14 +267,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 
-		pod := &corev1.Pod{
-			Name:      "worker-0",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-0", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
@@ -352,14 +364,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 
-		pod := &corev1.Pod{
-			Name:      "worker-stuck",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-stuck", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
@@ -529,14 +538,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 
-		pod := &corev1.Pod{
-			Name:      "worker-deleted",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-deleted", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())
@@ -797,14 +803,11 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
 		activatedRV := wlUpdate.ResourceVersion
 
-		pod := &corev1.Pod{
-			Name:      "worker-recover",
-			Namespace: ns.Name,
-			Labels:    map[string]string{constants.PodComputeDomainLabel: cdName},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: cleanupContainerName, Image: cleanupPauseImage}},
-			},
-		}
+		pod := utiltesting.MakePod("worker-recover", ns.Name).
+			Label(constants.PodComputeDomainLabel, cdName).
+			Container(cleanupContainerName).
+			Image(cleanupPauseImage).
+			Obj()
 		gomega.Expect(k8sClient.Create(ctx, pod)).To(gomega.Succeed())
 		pod.Status.Phase = corev1.PodRunning
 		gomega.Expect(k8sClient.Status().Update(ctx, pod)).To(gomega.Succeed())

@@ -15,4 +15,4 @@ webhooks:
       # ../default/kustomization.yaml). Keep it as the second entry: the replacement
       # addresses it by position. This literal applies only when config/webhook is
       # rendered alone.
-      - kueue-addons-system
+      - kueue-compute-domain-system

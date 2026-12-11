@@ -1,8 +1,7 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
-# Derive Go minor version from go.mod so docker-build stays in sync with go.mod
-GO_VERSION := $(shell awk '/^go /{split($$2, v, "."); print v[1] "." v[2]}' go.mod | head -n1)
-BASE_IMAGE ?= golang:$(GO_VERSION)
+# Optional override for the Dockerfile builder base image; empty keeps the pinned digest in Dockerfile.
+BASE_IMAGE ?=
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -74,8 +73,6 @@ test-integration: manifests generate fmt vet kustomize setup-envtest ## Run inte
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:
 # - KUBECTL_KUBERC=true
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= kueue-compute-domain-test-e2e
 
 .PHONY: setup-test-e2e
@@ -123,9 +120,9 @@ uninstall-compute-domain-crd: ## Uninstall the ComputeDomain CRD (from go.mod) f
 	"$(KUBECTL)" delete --ignore-not-found=true -f "$(COMPUTE_DOMAIN_CRD_DIR)"
 
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
+test-e2e: manifests generate fmt vet setup-test-e2e ## Run the e2e tests. Expected an isolated environment using Kind.
+	trap '$(MAKE) cleanup-test-e2e' EXIT; \
 	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
-	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
@@ -183,11 +180,21 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	- $(CONTAINER_TOOL) buildx rm kueue-compute-domain-builder
 	rm Dockerfile.cross
 
+# kustomize-build-default renders config/default with the controller image set to IMG.
+# It works on a temporary copy of config/, so tracked files stay unchanged.
+define kustomize-build-default
+tmpdir="$$(mktemp -d)"; \
+trap 'rm -rf "$$tmpdir"' EXIT; \
+cp -R config "$$tmpdir/config"; \
+printf 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- config/default\n' > "$$tmpdir/kustomization.yaml"; \
+(cd "$$tmpdir" && "$(KUSTOMIZE)" edit set image "controller=${IMG}"); \
+"$(KUSTOMIZE)" build "$$tmpdir"
+endef
+
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default > dist/install.yaml
+	$(kustomize-build-default) > dist/install.yaml
 
 ##@ Deployment
 
@@ -207,8 +214,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
+	$(kustomize-build-default) | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
