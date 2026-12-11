@@ -49,6 +49,13 @@ const (
 	eventActionDeleteCD        = "DeleteComputeDomain"
 )
 
+type staleDeleteReason int
+
+const (
+	staleDeleteNormal staleDeleteReason = iota
+	staleDeleteTeardownTimeout
+)
+
 // CleanupOption configures a CleanupReconciler.
 type CleanupOption func(*CleanupReconciler)
 
@@ -136,11 +143,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if r.teardownTimeout <= 0 {
-		deleted, err := r.deleteStaleComputeDomain(ctx, wl, cd)
-		if deleted {
-			recordComputeDomainDeleted(r.recorder, wl, cd)
-		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteNormal)
 	}
 
 	var pods corev1.PodList
@@ -155,11 +158,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if len(pods.Items) == 0 {
-		deleted, err := r.deleteStaleComputeDomain(ctx, wl, cd)
-		if deleted {
-			recordComputeDomainDeleted(r.recorder, wl, cd)
-		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteNormal)
 	}
 
 	now := r.clock.Now()
@@ -180,23 +179,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: remaining}, nil
 	}
 
-	deleted, err := r.deleteStaleComputeDomain(ctx, wl, cd)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if deleted && r.recorder != nil && wl != nil {
-		r.recorder.Eventf(
-			wl,
-			cd,
-			corev1.EventTypeWarning,
-			eventReasonTeardownTimeout,
-			eventActionDeleteCD,
-			"Deleted stale ComputeDomain %s after teardown timeout %s with active Pods",
-			cd.Name,
-			r.teardownTimeout,
-		)
-	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteTeardownTimeout)
 }
 
 // SetupWithManager registers the CleanupReconciler with the Manager.
@@ -303,25 +286,43 @@ func (r *CleanupReconciler) clearTeardownStart(ctx context.Context, cd *nvv1beta
 }
 
 // deleteStaleComputeDomain deletes a stale ComputeDomain with a UID precondition.
-// It returns true if the delete request was accepted, and false and nil if cd does not exist.
-// If wl is nil, it counts a cleaned orphan. It emits the Event for a failed deletion, the caller for a confirmed one.
+// It records delete and orphan metrics, logs the deletion, and emits the Workload Event.
 func (r *CleanupReconciler) deleteStaleComputeDomain(
 	ctx context.Context,
 	wl *kueue.Workload,
 	cd *nvv1beta1.ComputeDomain,
-) (bool, error) {
+	reason staleDeleteReason,
+) error {
 	deleted, err := deleteComputeDomain(ctx, r.client, cd, r.roleTracker)
 	if err != nil {
 		recordComputeDomainDeleteFailed(r.recorder, wl, cd, err)
-		return false, fmt.Errorf("deleting stale ComputeDomain: %w", err)
+		return fmt.Errorf("deleting stale ComputeDomain: %w", err)
 	}
-	if deleted {
-		ctrl.LoggerFrom(ctx).V(3).Info("Deleted stale ComputeDomain")
-		if wl == nil {
-			metrics.ReportOrphanCleaned(metrics.OrphanTypeComputeDomain, r.roleTracker)
+	if !deleted {
+		return nil
+	}
+	ctrl.LoggerFrom(ctx).V(3).Info("Deleted stale ComputeDomain")
+	if wl == nil {
+		metrics.ReportOrphanCleaned(metrics.OrphanTypeComputeDomain, r.roleTracker)
+		return nil
+	}
+	if reason == staleDeleteTeardownTimeout {
+		if r.recorder != nil {
+			r.recorder.Eventf(
+				wl,
+				cd,
+				corev1.EventTypeWarning,
+				eventReasonTeardownTimeout,
+				eventActionDeleteCD,
+				"Deleted stale ComputeDomain %s after teardown timeout %s with active Pods",
+				cd.Name,
+				r.teardownTimeout,
+			)
 		}
+		return nil
 	}
-	return deleted, nil
+	recordComputeDomainDeleted(r.recorder, wl, cd)
+	return nil
 }
 
 // mapWorkloadToComputeDomains enqueues all active managed ComputeDomain objects
