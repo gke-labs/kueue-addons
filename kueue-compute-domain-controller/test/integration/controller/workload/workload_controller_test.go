@@ -42,19 +42,19 @@ import (
 
 var _ = ginkgo.Describe("WorkloadReconciler", func() {
 	const (
-		managedCheckName   = kueue.AdmissionCheckReference("wl-compute-domain")
-		managedCheck2Name  = kueue.AdmissionCheckReference("wl-compute-domain-2")
-		unrelatedCheckName = kueue.AdmissionCheckReference("wl-other-check")
-		gpuResource        = corev1.ResourceName("nvidia.com/gpu")
-		testClusterQueue   = kueue.ClusterQueueReference("gb200-cq")
-		workersPodSet      = kueue.PodSetReference("workers")
+		gpuResource      = corev1.ResourceName("nvidia.com/gpu")
+		testClusterQueue = kueue.ClusterQueueReference("gb200-cq")
+		workersPodSet    = kueue.PodSetReference("workers")
 	)
 
 	var (
-		ns      *corev1.Namespace
-		gpuOne  = corev1.ResourceList{gpuResource: resource.MustParse("1")}
-		gpuZero = corev1.ResourceList{gpuResource: resource.MustParse("0")}
-		cpuOne  = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+		ns                 *corev1.Namespace
+		managedCheckName   kueue.AdmissionCheckReference
+		managedCheck2Name  kueue.AdmissionCheckReference
+		unrelatedCheckName kueue.AdmissionCheckReference
+		gpuOne             = corev1.ResourceList{gpuResource: resource.MustParse("1")}
+		gpuZero            = corev1.ResourceList{gpuResource: resource.MustParse("0")}
+		cpuOne             = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
 	)
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
@@ -70,10 +70,14 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ns))).To(gomega.Succeed())
 		})
 
+		managedCheckName = kueue.AdmissionCheckReference("wl-cd-" + ns.Name)
+		managedCheck2Name = kueue.AdmissionCheckReference("wl-cd-2-" + ns.Name)
+		unrelatedCheckName = kueue.AdmissionCheckReference("wl-other-" + ns.Name)
+
 		managedAC := utiltesting.MakeAdmissionCheck(string(managedCheckName)).
 			ControllerName(constants.ControllerName).
 			Obj()
-		gomega.Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, managedAC))).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, managedAC)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
 			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, managedAC))).To(gomega.Succeed())
 		})
@@ -86,7 +90,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		unrelatedAC := utiltesting.MakeAdmissionCheck(string(unrelatedCheckName)).
 			ControllerName("example.io/other-controller").
 			Obj()
-		gomega.Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, unrelatedAC))).To(gomega.Succeed())
+		gomega.Expect(k8sClient.Create(ctx, unrelatedAC)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
 			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, unrelatedAC))).To(gomega.Succeed())
 		})
@@ -639,5 +643,218 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		gomega.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
 		gomega.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending))
 		gomega.Expect(gotWL.Status.AdmissionChecks[0].Message).To(gomega.Equal("updated concurrently"))
+	})
+
+	ginkgo.It("recovers after deleting duplicate check and removes unactivated CD", func(ctx ginkgo.SpecContext) {
+		managedAC2 := utiltesting.MakeAdmissionCheck(string(managedCheck2Name)).
+			ControllerName(constants.ControllerName).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, managedAC2)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, managedAC2))).To(gomega.Succeed())
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			got := &kueue.AdmissionCheck{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(managedAC2), got)).To(gomega.Succeed())
+			g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.AdmissionCheckActive)).To(gomega.BeTrue())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		wl := utiltesting.MakeWorkload("dup-recover-wl", ns.Name).
+			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		now := time.Now()
+		wl = utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), now).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(now).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		var initialCD nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			initialCD = cdList.Items[0]
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("adding a second owned check to Workload status deletes unactivated ComputeDomain")
+		gomega.Eventually(func(g gomega.Gomega) {
+			current := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
+			updated := utiltesting.FromWorkload(current).
+				AdmissionChecks(
+					utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(now).Obj(),
+					utiltesting.MakeAdmissionCheckState(managedCheck2Name).LastTransitionTime(now).Obj(),
+				).
+				Obj()
+			g.Expect(k8sClient.Status().Update(ctx, updated)).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&initialCD), &nvv1beta1.ComputeDomain{})
+			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
+			for _, c := range gotWL.Status.AdmissionChecks {
+				g.Expect(c.State).To(gomega.Equal(kueue.CheckStatePending))
+				g.Expect(c.Message).To(gomega.ContainSubstring("multiple AdmissionChecks"))
+			}
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("deleting the second AdmissionCheck object allows the remaining check to proceed without SSA 422")
+		gomega.Expect(k8sClient.Delete(ctx, managedAC2)).To(gomega.Succeed())
+
+		var newCD nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			newCD = cdList.Items[0]
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		rct := utiltesting.MakeResourceClaimTemplate(newCD.Name, ns.Name).
+			ComputeDomainUID(newCD.UID).
+			WorkloadTarget().
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
+			g.Expect(gotWL.Status.AdmissionChecks[0].Name).To(gomega.Equal(managedCheckName))
+			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
+			g.Expect(gotWL.Status.AdmissionChecks[1].Name).To(gomega.Equal(managedCheck2Name))
+			g.Expect(gotWL.Status.AdmissionChecks[1].State).To(gomega.Equal(kueue.CheckStatePending))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("recreates ComputeDomain when ResourceClaimTemplate enters deletion", func(ctx ginkgo.SpecContext) {
+		wl := utiltesting.MakeWorkload("deleting-rct-wl", ns.Name).
+			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		now := time.Now()
+		wl = utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), now).
+			EvictedAt(now).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(now).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		cd1 := utiltesting.MakeComputeDomain("deleting-rct-wl-cd1", ns.Name).
+			OwnerWorkload(wl).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, cd1)).To(gomega.Succeed())
+
+		rct1 := utiltesting.MakeResourceClaimTemplate(cd1.Name, ns.Name).
+			ComputeDomainUID(cd1.UID).
+			WorkloadTarget().
+			Finalizers(constants.DriverComputeDomainLabel).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct1)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			current := &resourcev1.ResourceClaimTemplate{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(rct1), current); err == nil && len(current.Finalizers) > 0 {
+				current.Finalizers = nil
+				_ = k8sClient.Update(ctx, current)
+			}
+		})
+		gomega.Expect(k8sClient.Delete(ctx, rct1)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotRCT := &resourcev1.ResourceClaimTemplate{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rct1), gotRCT)).To(gomega.Succeed())
+			g.Expect(gotRCT.DeletionTimestamp.IsZero()).To(gomega.BeFalse())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			current := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
+			readmitted := utiltesting.FromWorkload(current).RemoveCondition(kueue.WorkloadEvicted).Obj()
+			g.Expect(k8sClient.Status().Update(ctx, readmitted)).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		var cd2 nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			g.Expect(cdList.Items[0].Name).NotTo(gomega.Equal(cd1.Name))
+			cd2 = cdList.Items[0]
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		rct2 := utiltesting.MakeResourceClaimTemplate(cd2.Name, ns.Name).
+			ComputeDomainUID(cd2.UID).
+			WorkloadTarget().
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct2)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
+			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates[0].Labels).To(
+				gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, cd2.Name),
+			)
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("watches AdmissionCheck creation and enforces Parameters == nil", func(ctx ginkgo.SpecContext) {
+		delayedACName := kueue.AdmissionCheckReference("delayed-cd-" + ns.Name)
+		wl := utiltesting.MakeWorkload("delayed-ac-wl", ns.Name).
+			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		now := time.Now()
+		wl = utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), now).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(delayedACName).LastTransitionTime(now).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		delayedAC := utiltesting.MakeAdmissionCheck(string(delayedACName)).
+			ControllerName(constants.ControllerName).
+			Parameters("example.io", "Config", "unsupported").
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, delayedAC)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, delayedAC))).To(gomega.Succeed())
+		})
+
+		ginkgo.By("verifying AdmissionCheck with Parameters != nil keeps check Pending with no ComputeDomain")
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending))
+			g.Expect(gotWL.Status.AdmissionChecks[0].Message).To(gomega.Equal("AdmissionCheck parameters are not supported"))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.BeEmpty())
+		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("clearing Spec.Parameters wakes WorkloadReconciler via watch and creates ComputeDomain")
+		gomega.Eventually(func(g gomega.Gomega) {
+			current := &kueue.AdmissionCheck{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(delayedAC), current)).To(gomega.Succeed())
+			current.Spec.Parameters = nil
+			g.Expect(k8sClient.Update(ctx, current)).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 	})
 })

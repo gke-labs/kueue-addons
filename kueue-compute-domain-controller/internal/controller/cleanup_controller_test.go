@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -651,6 +652,7 @@ func TestCleanupReconciler(t *testing.T) {
 			timeout:               teardownTimeout,
 			wantResult:            ctrl.Result{RequeueAfter: teardownTimeout},
 			wantPatchCalls:        1,
+			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Format(time.RFC3339Nano),
 		},
 		"stale ComputeDomain with mixed active and succeeded Pods waits": {
@@ -669,6 +671,7 @@ func TestCleanupReconciler(t *testing.T) {
 			timeout:               teardownTimeout,
 			wantResult:            ctrl.Result{RequeueAfter: teardownTimeout},
 			wantPatchCalls:        1,
+			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Format(time.RFC3339Nano),
 		},
 		"stale ComputeDomain during teardown wait requeues for remaining duration": {
@@ -698,6 +701,7 @@ func TestCleanupReconciler(t *testing.T) {
 			timeout:               teardownTimeout,
 			wantResult:            ctrl.Result{RequeueAfter: teardownTimeout},
 			wantPatchCalls:        1,
+			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Format(time.RFC3339Nano),
 		},
 		"stale ComputeDomain after teardown timeout emits event and deletes": {
@@ -757,7 +761,7 @@ func TestCleanupReconciler(t *testing.T) {
 			deleteErr:             errCDNotFound,
 			wantTeardownStartedAt: now.Add(-teardownTimeout).Format(time.RFC3339Nano),
 		},
-		"stale orphan ComputeDomain without Workload deletes after teardown timeout": {
+		"stale orphan ComputeDomain without Workload deletes after teardown timeout and emits event": {
 			objects: []client.Object{
 				baseCD.Clone().Annotation(
 					constants.TeardownStartedAtAnnotation,
@@ -767,6 +771,7 @@ func TestCleanupReconciler(t *testing.T) {
 			},
 			timeout:     teardownTimeout,
 			wantDeleted: true,
+			wantEvents:  []string{wantTimeoutEvent},
 		},
 		"NotFound on patch returns without requeue": {
 			objects: []client.Object{
@@ -778,6 +783,7 @@ func TestCleanupReconciler(t *testing.T) {
 			timeout:        teardownTimeout,
 			patchErr:       errCDNotFound,
 			wantPatchCalls: 1,
+			wantPatchHasRV: true,
 		},
 		"transient patch error is returned": {
 			objects: []client.Object{
@@ -788,6 +794,7 @@ func TestCleanupReconciler(t *testing.T) {
 			patchErr:       errPatchFailed,
 			wantErr:        errPatchFailed,
 			wantPatchCalls: 1,
+			wantPatchHasRV: true,
 		},
 		"transient delete error is returned": {
 			objects: []client.Object{
@@ -812,8 +819,11 @@ func TestCleanupReconciler(t *testing.T) {
 				t.Fatalf("failed to add nvv1beta1 scheme: %v", err)
 			}
 
-			patchCalls := 0
-			patchHasRV := false
+			var (
+				patchMu    sync.Mutex
+				patchCalls int
+				patchHasRV bool
+			)
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(tc.objects...).
@@ -855,10 +865,13 @@ func TestCleanupReconciler(t *testing.T) {
 						patch client.Patch,
 						opts ...client.PatchOption,
 					) error {
+						data, err := patch.Data(obj)
+						patchMu.Lock()
 						patchCalls++
-						if data, err := patch.Data(obj); err == nil {
+						if err == nil {
 							patchHasRV = strings.Contains(string(data), `"resourceVersion":"`+testCDRV+`"`)
 						}
+						patchMu.Unlock()
 						if tc.patchErr != nil {
 							return tc.patchErr
 						}
@@ -913,11 +926,15 @@ func TestCleanupReconciler(t *testing.T) {
 			if diff := cmp.Diff(tc.wantResult, gotResult); diff != "" {
 				t.Errorf("unexpected Reconcile() result (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(tc.wantPatchCalls, patchCalls); diff != "" {
+			patchMu.Lock()
+			gotPatchCalls := patchCalls
+			gotPatchHasRV := patchHasRV
+			patchMu.Unlock()
+			if diff := cmp.Diff(tc.wantPatchCalls, gotPatchCalls); diff != "" {
 				t.Errorf("unexpected Patch() call count (-want,+got):\n%s", diff)
 			}
-			if patchHasRV != tc.wantPatchHasRV {
-				t.Errorf("Patch() carried resourceVersion = %v, want %v", patchHasRV, tc.wantPatchHasRV)
+			if gotPatchHasRV != tc.wantPatchHasRV {
+				t.Errorf("Patch() carried resourceVersion = %v, want %v", gotPatchHasRV, tc.wantPatchHasRV)
 			}
 
 			gotCD := &nvv1beta1.ComputeDomain{}
@@ -1557,5 +1574,157 @@ func TestIndexActivePodByComputeDomain(t *testing.T) {
 				t.Errorf("indexActivePodByComputeDomain() mismatch (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestIndexWorkloadByAdmissionCheck(t *testing.T) {
+	testCases := map[string]struct {
+		obj  client.Object
+		want []string
+	}{
+		"indexes all non-empty AdmissionCheck names": {
+			obj: utiltesting.MakeWorkload("wl-1", testCleanupNS).
+				AdmissionChecks(
+					utiltesting.MakeAdmissionCheckState("ac-1").Obj(),
+					utiltesting.MakeAdmissionCheckState("").Obj(),
+					utiltesting.MakeAdmissionCheckState("ac-2").Obj(),
+				).
+				Obj(),
+			want: []string{"ac-1", "ac-2"},
+		},
+		"returns nil when Workload has no AdmissionChecks": {
+			obj:  utiltesting.MakeWorkload("wl-empty", testCleanupNS).Obj(),
+			want: nil,
+		},
+		"non-Workload object returns nil": {
+			obj:  utiltesting.MakeComputeDomain(testCleanupCDName, testCleanupNS).Obj(),
+			want: nil,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			got := indexWorkloadByAdmissionCheck(tc.obj)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("indexWorkloadByAdmissionCheck() mismatch (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCleanupAdmissionCheckPredicate(t *testing.T) {
+	managed := utiltesting.MakeAdmissionCheck(string(testCleanupCheckName)).
+		ControllerName(constants.ControllerName)
+	foreign := utiltesting.MakeAdmissionCheck(string(testCleanupCheckName)).
+		ControllerName("example.io/other")
+
+	pred := cleanupAdmissionCheckPredicate()
+
+	testCases := map[string]struct {
+		eventKind predicateEventKind
+		objOld    *kueue.AdmissionCheck
+		objNew    *kueue.AdmissionCheck
+		want      bool
+	}{
+		"create AdmissionCheck is ignored": {
+			eventKind: predicateEventCreate,
+			objNew:    managed.Clone().Obj(),
+			want:      false,
+		},
+		"update changing controllerName is ignored": {
+			eventKind: predicateEventUpdate,
+			objOld:    managed.Clone().Obj(),
+			objNew:    foreign.Clone().Obj(),
+			want:      false,
+		},
+		"update staying owned is ignored": {
+			eventKind: predicateEventUpdate,
+			objOld:    managed.Clone().Obj(),
+			objNew:    managed.Clone().Generation(2).Obj(),
+			want:      false,
+		},
+		"delete managed triggers": {
+			eventKind: predicateEventDelete,
+			objNew:    managed.Clone().Obj(),
+			want:      true,
+		},
+		"delete foreign is ignored": {
+			eventKind: predicateEventDelete,
+			objNew:    foreign.Clone().Obj(),
+			want:      false,
+		},
+		"generic AdmissionCheck event is ignored": {
+			eventKind: predicateEventGeneric,
+			objNew:    managed.Clone().Obj(),
+			want:      false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			var got bool
+			switch tc.eventKind {
+			case predicateEventCreate:
+				got = pred.Create(event.TypedCreateEvent[*kueue.AdmissionCheck]{Object: tc.objNew})
+			case predicateEventUpdate:
+				got = pred.Update(event.TypedUpdateEvent[*kueue.AdmissionCheck]{ObjectOld: tc.objOld, ObjectNew: tc.objNew})
+			case predicateEventDelete:
+				got = pred.Delete(event.TypedDeleteEvent[*kueue.AdmissionCheck]{Object: tc.objNew})
+			case predicateEventGeneric:
+				got = pred.Generic(event.TypedGenericEvent[*kueue.AdmissionCheck]{Object: tc.objNew})
+			default:
+				t.Fatalf("unknown eventKind %d", tc.eventKind)
+			}
+			if got != tc.want {
+				t.Errorf("cleanupAdmissionCheckPredicate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMapAdmissionCheckToComputeDomains(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	wl1 := utiltesting.MakeWorkload("wl-1", testCleanupNS).
+		UID("wl-uid-1").
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(testCleanupCheckName).Obj()).
+		Obj()
+	wl2 := utiltesting.MakeWorkload("wl-2", "other").
+		UID("wl-uid-2").
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState("other-ac").Obj()).
+		Obj()
+
+	scheme := runtime.NewScheme()
+	if err := kueue.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add kueue scheme: %v", err)
+	}
+	if err := nvv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add nvv1beta1 scheme: %v", err)
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&kueue.Workload{}, workloadAdmissionCheckIndexKey, indexWorkloadByAdmissionCheck).
+		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainWorkloadUIDIndexKey, indexComputeDomainByWorkloadUID).
+		WithObjects(
+			wl1,
+			wl2,
+			utiltesting.MakeComputeDomain("cd-1", testCleanupNS).WorkloadUID("wl-uid-1").Obj(),
+			utiltesting.MakeComputeDomain("cd-1-deleting", testCleanupNS).
+				WorkloadUID("wl-uid-1").
+				Finalizers("test/finalizer").
+				DeletionTimestamp(now).
+				Obj(),
+			utiltesting.MakeComputeDomain("cd-2", "other").WorkloadUID("wl-uid-2").Obj(),
+		).
+		Build()
+
+	r := NewCleanupReconciler(fakeClient, nil)
+	got := r.mapAdmissionCheckToComputeDomains(t.Context(), utiltesting.MakeAdmissionCheck(string(testCleanupCheckName)).Obj())
+	want := []reconcile.Request{{Namespace: testCleanupNS, Name: "cd-1"}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("mapAdmissionCheckToComputeDomains() mismatch (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]reconcile.Request(nil), r.mapAdmissionCheckToComputeDomains(t.Context(), nil)); diff != "" {
+		t.Errorf("mapAdmissionCheckToComputeDomains(nil) mismatch (-want,+got):\n%s", diff)
 	}
 }

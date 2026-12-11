@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,22 +55,24 @@ import (
 )
 
 const (
-	testWorkloadNamespace   = "team-a"
-	testWorkloadName        = "train"
-	testWorkloadUID         = types.UID("wl-uid-1")
-	testWorkersPodSet       = kueue.PodSetReference("workers")
-	testComputeDomainSuffix = "x7k2p"
-	testComputeDomainName   = testWorkloadName + "-" + testComputeDomainSuffix
-	testWriteOpPatchCD      = "patch-cd"
-	testWriteOpApplyStatus  = "apply-workload-status"
-	testGPUResourceName     = corev1.ResourceName("nvidia.com/gpu")
-	testACName              = kueue.AdmissionCheckReference("compute-domain")
-	testACName2             = kueue.AdmissionCheckReference("compute-domain-2")
-	otherACName             = kueue.AdmissionCheckReference("other-check")
-	migResourceName         = corev1.ResourceName("nvidia.com/mig-1g.24gb")
-	cdUID1                  = types.UID("cd-uid-1")
-	cdUID2                  = types.UID("cd-uid-2")
-	collidingSuffix         = "s1111"
+	testWorkloadNamespace     = "team-a"
+	testWorkloadName          = "train"
+	testWorkloadUID           = types.UID("wl-uid-1")
+	testWorkersPodSet         = kueue.PodSetReference("workers")
+	testComputeDomainSuffix   = "x7k2p"
+	testComputeDomainName     = testWorkloadName + "-" + testComputeDomainSuffix
+	testWriteOpPatchCD        = "patch-cd"
+	testWriteOpApplyStatus    = "apply-workload-status"
+	testGPUResourceName       = corev1.ResourceName("nvidia.com/gpu")
+	testACName                = kueue.AdmissionCheckReference("compute-domain")
+	testACName2               = kueue.AdmissionCheckReference("compute-domain-2")
+	otherACName               = kueue.AdmissionCheckReference("other-check")
+	migResourceName           = corev1.ResourceName("nvidia.com/mig-1g.24gb")
+	cdUID1                    = types.UID("cd-uid-1")
+	cdUID2                    = types.UID("cd-uid-2")
+	collidingSuffix           = "s1111"
+	testTrainerContainer      = "trainer"
+	wantDuplicateWarningEvent = "Warning DuplicateAdmissionChecks Workload has 2 AdmissionChecks managed by kueue-addons.gke.io/compute-domain; at most one is supported"
 )
 
 type workloadReconcilerTestCase struct {
@@ -93,6 +96,7 @@ type workloadReconcilerTestCase struct {
 	wantAPIReaderGetCount  *int
 	wantCDPatchHasRV       bool
 	wantAppliedCheckNames  []kueue.AdmissionCheckReference
+	wantFieldOwners        []string
 }
 
 func TestWorkloadReconciler(t *testing.T) {
@@ -259,14 +263,8 @@ func TestWorkloadReconciler(t *testing.T) {
 				Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC, managedAC2, otherAC},
 			// fake.Client lacks CRD OpenAPI listType=map metadata so SSA replaces the slice with
-			// the applied entries; multi-check SSA merging is verified in envtest integration tests.
+			// the last single-check apply entry; multi-check SSA merging is verified in envtest integration tests.
 			wantChecks: []kueue.AdmissionCheckState{
-				{
-					Name:               testACName,
-					State:              kueue.CheckStatePending,
-					LastTransitionTime: transitionTime,
-					Message:            msgDuplicateAdmissionChecks,
-				},
 				{
 					Name:               testACName2,
 					State:              kueue.CheckStatePending,
@@ -275,12 +273,48 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantEvents: []string{
-				"Warning DuplicateAdmissionChecks Workload has 2 AdmissionChecks managed by kueue-addons.gke.io/compute-domain; at most one is supported",
+				wantDuplicateWarningEvent,
 			},
-			wantStatusApplyCount:  1,
+			wantStatusApplyCount:  2,
 			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName, testACName2},
+			wantFieldOwners:       []string{checkFieldOwner(testACName), checkFieldOwner(testACName2)},
 		},
-		"duplicate managed admission checks with one drifted message re-applies all owned Pending checks": {
+		"duplicate managed admission checks delete unactivated ComputeDomain and preserve activated ComputeDomain": {
+			workload: baseWL.Clone().
+				AdmissionChecks(pendingCheck, pendingCheck2).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC, managedAC2},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Obj(),
+				utiltesting.MakeComputeDomain("train-stale-cd", testWorkloadNamespace).
+					UID(cdUID2).
+					Activated("99").
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+			},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName2,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            msgDuplicateAdmissionChecks,
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-stale-cd", testWorkloadNamespace).
+					UID(cdUID2).
+					Activated("99").
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+			},
+			wantEvents: []string{
+				wantDuplicateWarningEvent,
+			},
+			wantStatusApplyCount:  2,
+			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName, testACName2},
+			wantFieldOwners:       []string{checkFieldOwner(testACName), checkFieldOwner(testACName2)},
+		},
+		"duplicate managed admission checks with one drifted message re-applies only drifted check": {
 			workload: baseWL.Clone().
 				AdmissionChecks(
 					kueue.AdmissionCheckState{
@@ -305,18 +339,13 @@ func TestWorkloadReconciler(t *testing.T) {
 					LastTransitionTime: transitionTime,
 					Message:            msgDuplicateAdmissionChecks,
 				},
-				{
-					Name:               testACName2,
-					State:              kueue.CheckStatePending,
-					LastTransitionTime: transitionTime,
-					Message:            msgDuplicateAdmissionChecks,
-				},
 			},
 			wantEvents: []string{
-				"Warning DuplicateAdmissionChecks Workload has 2 AdmissionChecks managed by kueue-addons.gke.io/compute-domain; at most one is supported",
+				wantDuplicateWarningEvent,
 			},
 			wantStatusApplyCount:  1,
-			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName, testACName2},
+			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
+			wantFieldOwners:       []string{checkFieldOwner(testACName)},
 		},
 		"duplicate managed admission checks already carrying error message perform zero writes": {
 			workload: baseWL.Clone().
@@ -351,6 +380,17 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantStatusApplyCount: 0,
+		},
+		"duplicate managed admission checks stop after the Workload is deleted concurrently": {
+			workload: baseWL.Clone().
+				AdmissionChecks(pendingCheck, pendingCheck2, otherCheck).
+				Obj(),
+			admissionChecks:       []*kueue.AdmissionCheck{managedAC, managedAC2, otherAC},
+			statusApplyErr:        errWorkloadNotFound,
+			wantChecks:            []kueue.AdmissionCheckState{pendingCheck, pendingCheck2, otherCheck},
+			wantStatusApplyCount:  1,
+			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
+			wantFieldOwners:       []string{checkFieldOwner(testACName)},
 		},
 		"no matching podsets deletes unactivated ComputeDomain and marks Ready": {
 			workload: baseWL.Clone().
@@ -555,6 +595,21 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:  0,
 			wantAPIReaderGetCount: new(1),
 		},
+		"missing ResourceClaimTemplate after claim template timeout skips the event when the Workload is deleted concurrently": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().CreationTimestamp(expired).Obj(),
+			},
+			statusApplyErr: errWorkloadNotFound,
+			wantResult:     ctrl.Result{},
+			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().CreationTimestamp(expired).Obj(),
+			},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(1),
+		},
 		"cache-lag duplicate unactivated ComputeDomains keeps oldest and deletes extras": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
@@ -577,7 +632,7 @@ func TestWorkloadReconciler(t *testing.T) {
 						{
 							Name:        testWorkersPodSet,
 							Labels:      map[string]string{constants.PodComputeDomainLabel: testComputeDomainName},
-							Annotations: map[string]string{constants.PodContainersAnnotation: "trainer"},
+							Annotations: map[string]string{constants.PodContainersAnnotation: testTrainerContainer},
 						},
 					},
 				},
@@ -636,23 +691,52 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			wantStatusApplyCount: 1,
 		},
-		"deleting ResourceClaimTemplate with matching UID is not accepted": {
-			workload:        baseWL.Clone().Obj(),
+		"deleting ResourceClaimTemplate with matching UID deletes unactivated ComputeDomain and recreates": {
+			workload: baseWL.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            "stale waiting message",
+				}).
+				Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{
 				baseRCT.Clone().Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
 			},
+			suffixes:   []string{"recreated"},
 			wantResult: ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
 					State:              kueue.CheckStatePending,
 					LastTransitionTime: transitionTime,
-					Message:            `Waiting for deleting ResourceClaimTemplate "` + testComputeDomainName + `"`,
+					Message:            `Waiting for ResourceClaimTemplate "train-recreated"`,
 				},
 			},
-			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-recreated", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
+			},
+			wantStatusApplyCount: 1,
+		},
+		"managed admission check with parameters keeps check Pending and deletes unactivated ComputeDomain": {
+			workload: baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{
+				utiltesting.MakeAdmissionCheck(string(testACName)).
+					ControllerName(constants.ControllerName).
+					Parameters("example.io", "Config", "unsupported").
+					Obj(),
+			},
+			computeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            conditionMessageParametersNotSupported,
+				},
+			},
 			wantStatusApplyCount: 1,
 		},
 		"activates ComputeDomain with optimistic lock before marking check Ready": {
@@ -736,7 +820,7 @@ func TestWorkloadReconciler(t *testing.T) {
 						{
 							Name:        testWorkersPodSet,
 							Labels:      map[string]string{constants.PodComputeDomainLabel: testComputeDomainName},
-							Annotations: map[string]string{constants.PodContainersAnnotation: "trainer"},
+							Annotations: map[string]string{constants.PodContainersAnnotation: testTrainerContainer},
 						},
 					},
 				},
@@ -773,6 +857,23 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantWriteOrder:       []string{testWriteOpPatchCD},
 			wantStatusApplyCount: 0,
 			wantCDPatchHasRV:     true,
+		},
+		"Workload status apply conflict is returned on crash resume without re-stamping": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			statusApplyErr: errApplyConflict,
+			wantErr:        errApplyConflict,
+			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantWriteOrder:        []string{testWriteOpApplyStatus},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(0),
 		},
 		"Workload status apply conflict is returned after activation": {
 			workload:        baseWL.Clone().Obj(),
@@ -813,16 +914,20 @@ func TestWorkloadReconciler(t *testing.T) {
 }
 
 type reconcileWriteTracker struct {
+	mu                sync.Mutex
 	statusApply       utiltesting.StatusApplyRecorder[*kueueac.WorkloadApplyConfiguration]
 	cdPatchErr        error
 	writeOrder        []string
 	apiReaderGetCount int
 	cdPatchHasRV      bool
+	cdPatchMissingRV  bool
 }
 
 func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Funcs {
 	tr.statusApply.OnApply = func(*kueueac.WorkloadApplyConfiguration) {
+		tr.mu.Lock()
 		tr.writeOrder = append(tr.writeOrder, testWriteOpApplyStatus)
+		tr.mu.Unlock()
 	}
 	funcs := tr.statusApply.InterceptorFuncs()
 	funcs.Patch = func(
@@ -833,10 +938,18 @@ func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Func
 		opts ...client.PatchOption,
 	) error {
 		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok {
+			data, err := patch.Data(obj)
+			tr.mu.Lock()
 			tr.writeOrder = append(tr.writeOrder, testWriteOpPatchCD)
-			if data, err := patch.Data(obj); err == nil {
-				tr.cdPatchHasRV = strings.Contains(string(data), `"resourceVersion":"42"`)
+			if err == nil {
+				hasRV := strings.Contains(string(data), `"resourceVersion":"`)
+				if hasRV {
+					tr.cdPatchHasRV = true
+				} else {
+					tr.cdPatchMissingRV = true
+				}
 			}
+			tr.mu.Unlock()
 			if tr.cdPatchErr != nil {
 				return tr.cdPatchErr
 			}
@@ -894,30 +1007,39 @@ func (tr *reconcileWriteTracker) buildClients(t *testing.T, tc workloadReconcile
 				obj client.Object,
 				opts ...client.GetOption,
 			) error {
+				tr.mu.Lock()
 				tr.apiReaderGetCount++
+				tr.mu.Unlock()
 				return c.Get(ctx, key, obj, opts...)
 			},
 		})
 
-	var sharedObjs []client.Object
+	var cachedObjs []client.Object
+	var readerObjs []client.Object
 	if tc.workload != nil {
-		sharedObjs = append(sharedObjs, tc.workload)
+		cachedObjs = append(cachedObjs, tc.workload)
+		readerObjs = append(readerObjs, tc.workload)
 	}
 	for _, ac := range tc.admissionChecks {
-		sharedObjs = append(sharedObjs, ac)
+		cachedObjs = append(cachedObjs, ac)
+		readerObjs = append(readerObjs, ac)
 	}
 	for _, cd := range tc.computeDomains {
-		sharedObjs = append(sharedObjs, cd)
+		cachedObjs = append(cachedObjs, cd)
+		readerObjs = append(readerObjs, cd)
 	}
 	for _, rct := range tc.claimTemplates {
-		sharedObjs = append(sharedObjs, rct)
+		cachedObjs = append(cachedObjs, rct)
+		readerObjs = append(readerObjs, rct)
 	}
-	for _, obj := range sharedObjs {
-		cachedBuilder = cachedBuilder.WithObjects(obj)
+	for _, obj := range cachedObjs {
+		cachedBuilder = cachedBuilder.WithObjects(obj.DeepCopyObject().(client.Object))
+	}
+	for _, obj := range readerObjs {
 		apiReaderBuilder = apiReaderBuilder.WithObjects(obj.DeepCopyObject().(client.Object))
 	}
 	for _, rct := range tc.apiReaderOnlyTemplates {
-		apiReaderBuilder = apiReaderBuilder.WithObjects(rct)
+		apiReaderBuilder = apiReaderBuilder.WithObjects(rct.DeepCopyObject().(client.Object))
 	}
 
 	return cachedBuilder.Build(), apiReaderBuilder.Build()
@@ -935,37 +1057,58 @@ func (tr *reconcileWriteTracker) assertStatusApply(t *testing.T, tc workloadReco
 	if tc.wantStatusApplyCount == 0 {
 		return
 	}
-	if diff := cmp.Diff(constants.ControllerName, tr.statusApply.FieldOwner); diff != "" {
-		t.Errorf("unexpected SSA field manager (-want,+got):\n%s", diff)
-	}
-	if !tr.statusApply.Force {
-		t.Errorf("expected ForceOwnership on SSA status apply")
-	}
-	applied := tr.statusApply.LastApplied
-	if applied == nil {
-		t.Fatalf("expected WorkloadApplyConfiguration payload")
-	}
-	if applied.Spec != nil {
-		t.Errorf("expected SSA status apply payload to omit spec")
-	}
-	var gotRV string
-	if applied.ObjectMetaApplyConfiguration != nil && applied.ResourceVersion != nil {
-		gotRV = *applied.ResourceVersion
-	}
-	if gotRV == "" {
-		t.Errorf("expected non-empty SSA resourceVersion")
-	}
-	if tc.workload != nil {
-		if diff := cmp.Diff(tc.workload.ResourceVersion, gotRV); diff != "" {
-			t.Errorf("unexpected SSA resourceVersion (-want,+got):\n%s", diff)
+	if tc.wantFieldOwners != nil {
+		if diff := cmp.Diff(tc.wantFieldOwners, tr.statusApply.FieldOwners); diff != "" {
+			t.Errorf("unexpected SSA field managers (-want,+got):\n%s", diff)
 		}
+	} else {
+		wantOwner := checkFieldOwner(testACName)
+		for _, gotOwner := range tr.statusApply.FieldOwners {
+			if diff := cmp.Diff(wantOwner, gotOwner); diff != "" {
+				t.Errorf("unexpected SSA field manager (-want,+got):\n%s", diff)
+			}
+		}
+	}
+	wantForces := make([]bool, len(tr.statusApply.Applied))
+	for i := range wantForces {
+		wantForces[i] = true
+	}
+	if diff := cmp.Diff(wantForces, tr.statusApply.Forces); diff != "" {
+		t.Errorf("unexpected ForceOwnership values (-want,+got):\n%s", diff)
+	}
+	var prevRV string
+	for i, applied := range tr.statusApply.Applied {
+		if applied == nil {
+			t.Fatalf("expected non-nil WorkloadApplyConfiguration payload at index %d", i)
+		}
+		if applied.Spec != nil {
+			t.Errorf("status apply %d: expected SSA status apply payload to omit spec", i)
+		}
+		var gotRV string
+		if applied.ObjectMetaApplyConfiguration != nil && applied.ResourceVersion != nil {
+			gotRV = *applied.ResourceVersion
+		}
+		if gotRV == "" {
+			t.Errorf("status apply %d: expected non-empty SSA resourceVersion", i)
+		}
+		if i == 0 && tc.workload != nil {
+			if diff := cmp.Diff(tc.workload.ResourceVersion, gotRV); diff != "" {
+				t.Errorf("status apply %d: unexpected SSA resourceVersion (-want,+got):\n%s", i, diff)
+			}
+		}
+		if i > 0 && gotRV == prevRV {
+			t.Errorf("status apply %d: resourceVersion %q was not refreshed after the previous apply", i, gotRV)
+		}
+		prevRV = gotRV
 	}
 	if tc.wantAppliedCheckNames != nil {
 		var gotCheckNames []kueue.AdmissionCheckReference
-		if applied.Status != nil {
-			for _, acCfg := range applied.Status.AdmissionChecks {
-				if acCfg.Name != nil {
-					gotCheckNames = append(gotCheckNames, *acCfg.Name)
+		for _, applied := range tr.statusApply.Applied {
+			if applied.Status != nil {
+				for _, acCfg := range applied.Status.AdmissionChecks {
+					if acCfg.Name != nil {
+						gotCheckNames = append(gotCheckNames, *acCfg.Name)
+					}
 				}
 			}
 		}
@@ -1034,8 +1177,8 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 			t.Errorf("unexpected uncached APIReader Get count (-want,+got):\n%s", diff)
 		}
 	}
-	if tc.wantCDPatchHasRV && !tracker.cdPatchHasRV {
-		t.Errorf("expected ComputeDomain activation patch to include optimistic lock resourceVersion")
+	if tc.wantCDPatchHasRV && (!tracker.cdPatchHasRV || tracker.cdPatchMissingRV) {
+		t.Errorf("expected every ComputeDomain activation patch to include optimistic lock resourceVersion")
 	}
 	if tc.wantWriteOrder != nil {
 		if diff := cmp.Diff(tc.wantWriteOrder, tracker.writeOrder); diff != "" {
@@ -1136,8 +1279,7 @@ func TestWorkloadPredicate(t *testing.T) {
 
 	eligible := utiltesting.MakeWorkload("wl", "ns").
 		Condition(quotaReserved).
-		AdmissionChecks(kueue.AdmissionCheckState{Name: "cd", State: kueue.CheckStatePending}).
-		Obj()
+		AdmissionChecks(kueue.AdmissionCheckState{Name: "cd", State: kueue.CheckStatePending})
 
 	pred := workloadPredicate()
 
@@ -1148,7 +1290,7 @@ func TestWorkloadPredicate(t *testing.T) {
 	}{
 		"create eligible pending workload": {
 			eventKind: predicateEventCreate,
-			obj:       eligible,
+			obj:       eligible.Clone().Obj(),
 			want:      true,
 		},
 		"create workload without quota reservation": {
@@ -1196,17 +1338,44 @@ func TestWorkloadPredicate(t *testing.T) {
 		},
 		"update eligible pending workload": {
 			eventKind: predicateEventUpdate,
-			obj:       eligible,
+			obj:       eligible.Clone().Obj(),
 			want:      true,
+		},
+		"update workload without quota reservation is ignored": {
+			eventKind: predicateEventUpdate,
+			obj:       eligible.Clone().RemoveCondition(kueue.WorkloadQuotaReserved).Obj(),
+			want:      false,
+		},
+		"update evicted workload is ignored": {
+			eventKind: predicateEventUpdate,
+			obj:       eligible.Clone().Condition(evicted).Obj(),
+			want:      false,
+		},
+		"update finished workload is ignored": {
+			eventKind: predicateEventUpdate,
+			obj:       eligible.Clone().Condition(finished).Obj(),
+			want:      false,
+		},
+		"update deleting workload is ignored": {
+			eventKind: predicateEventUpdate,
+			obj:       eligible.Clone().Finalizers("kueue.x-k8s.io/resource-in-use").DeletionTimestamp(now).Obj(),
+			want:      false,
+		},
+		"update workload with all checks Ready is ignored": {
+			eventKind: predicateEventUpdate,
+			obj: eligible.Clone().AdmissionChecks(
+				kueue.AdmissionCheckState{Name: "cd", State: kueue.CheckStateReady},
+			).Obj(),
+			want: false,
 		},
 		"delete eligible workload": {
 			eventKind: predicateEventDelete,
-			obj:       eligible,
+			obj:       eligible.Clone().Obj(),
 			want:      false,
 		},
 		"generic eligible workload": {
 			eventKind: predicateEventGeneric,
-			obj:       eligible,
+			obj:       eligible.Clone().Obj(),
 			want:      false,
 		},
 	}
@@ -1374,6 +1543,36 @@ func TestResourceClaimTemplatePredicate(t *testing.T) {
 			oldObj:    valid.Clone().Obj(),
 			obj:       valid.Clone().ComputeDomainUID("cd-uid-new").Obj(),
 			want:      true,
+		},
+		"update starting deletion of relevant template triggers": {
+			eventKind: predicateEventUpdate,
+			oldObj:    valid.Clone().Obj(),
+			obj: valid.Clone().
+				Finalizers(constants.DriverComputeDomainLabel).
+				DeletionTimestamp(now).
+				Obj(),
+			want: true,
+		},
+		"update of already deleting template is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj: valid.Clone().
+				Finalizers(constants.DriverComputeDomainLabel).
+				DeletionTimestamp(now).
+				Obj(),
+			obj: valid.Clone().
+				Finalizers(constants.DriverComputeDomainLabel, "other-finalizer").
+				DeletionTimestamp(now).
+				Obj(),
+			want: false,
+		},
+		"update starting deletion of unlabeled template is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    utiltesting.MakeResourceClaimTemplate("rct", "ns").Obj(),
+			obj: utiltesting.MakeResourceClaimTemplate("rct", "ns").
+				Finalizers(constants.DriverComputeDomainLabel).
+				DeletionTimestamp(now).
+				Obj(),
+			want: false,
 		},
 		"create daemon claim template is ignored": {
 			eventKind: predicateEventCreate,
@@ -1608,5 +1807,186 @@ func TestCacheOptions(t *testing.T) {
 				t.Errorf("Pod cache Transform = nil, want non-nil")
 			}
 		})
+	}
+}
+
+func TestCheckFieldOwner(t *testing.T) {
+	const prefixLen = len(constants.ControllerName) + 1
+	exactName := kueue.AdmissionCheckReference(strings.Repeat("a", maxFieldManagerLen-prefixLen))
+	longNameA := kueue.AdmissionCheckReference(strings.Repeat("b", maxFieldManagerLen))
+	longNameB := kueue.AdmissionCheckReference(strings.Repeat("b", maxFieldManagerLen-1) + "c")
+
+	testCases := map[string]struct {
+		checkName kueue.AdmissionCheckReference
+		want      string
+		wantExact bool
+	}{
+		"short check name uses literal suffix": {
+			checkName: testACName,
+			want:      constants.ControllerName + "/" + string(testACName),
+			wantExact: true,
+		},
+		"exact 128-char boundary is preserved without hashing": {
+			checkName: exactName,
+			want:      constants.ControllerName + "/" + string(exactName),
+			wantExact: true,
+		},
+		"over-limit name is deterministically truncated with hash suffix": {
+			checkName: longNameA,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			got := checkFieldOwner(tc.checkName)
+			if len(got) > maxFieldManagerLen {
+				t.Errorf("len(checkFieldOwner(%q)) = %d, want <= %d", tc.checkName, len(got), maxFieldManagerLen)
+			}
+			if tc.wantExact {
+				if diff := cmp.Diff(tc.want, got); diff != "" {
+					t.Errorf("checkFieldOwner() mismatch (-want,+got):\n%s", diff)
+				}
+				return
+			}
+			if len(got) != maxFieldManagerLen {
+				t.Errorf("truncated len(checkFieldOwner()) = %d, want %d", len(got), maxFieldManagerLen)
+			}
+			if got != checkFieldOwner(tc.checkName) {
+				t.Errorf("checkFieldOwner() is not deterministic for %q", tc.checkName)
+			}
+			if got == checkFieldOwner(longNameB) {
+				t.Errorf("distinct long names produced identical field owners: %q", got)
+			}
+		})
+	}
+}
+
+func TestWorkloadAdmissionCheckPredicate(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	managed := utiltesting.MakeAdmissionCheck(string(testACName)).ControllerName(constants.ControllerName)
+	foreign := utiltesting.MakeAdmissionCheck(string(testACName)).ControllerName("example.io/other")
+	pred := workloadAdmissionCheckPredicate()
+
+	testCases := map[string]struct {
+		eventKind predicateEventKind
+		oldObj    *kueue.AdmissionCheck
+		obj       *kueue.AdmissionCheck
+		want      bool
+	}{
+		"create owned active check triggers": {
+			eventKind: predicateEventCreate,
+			obj:       managed.Clone().Obj(),
+			want:      true,
+		},
+		"create foreign check is ignored": {
+			eventKind: predicateEventCreate,
+			obj:       foreign.Clone().Obj(),
+			want:      false,
+		},
+		"create deleting check is ignored": {
+			eventKind: predicateEventCreate,
+			obj:       managed.Clone().Finalizers("test/fin").DeletionTimestamp(now).Obj(),
+			want:      false,
+		},
+		"update adding parameters triggers": {
+			eventKind: predicateEventUpdate,
+			oldObj:    managed.Clone().Obj(),
+			obj:       managed.Clone().Parameters("example.io", "Config", "cfg").Obj(),
+			want:      true,
+		},
+		"update removing parameters triggers": {
+			eventKind: predicateEventUpdate,
+			oldObj:    managed.Clone().Parameters("example.io", "Config", "cfg").Obj(),
+			obj:       managed.Clone().Obj(),
+			want:      true,
+		},
+		"update status only is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    managed.Clone().Obj(),
+			obj:       managed.Clone().Condition(metav1.Condition{Type: kueue.AdmissionCheckActive, Status: metav1.ConditionTrue}).Obj(),
+			want:      false,
+		},
+		"update becoming foreign is ignored": {
+			eventKind: predicateEventUpdate,
+			oldObj:    managed.Clone().Obj(),
+			obj:       foreign.Clone().Obj(),
+			want:      false,
+		},
+		"delete owned AdmissionCheck triggers": {
+			eventKind: predicateEventDelete,
+			obj:       managed.Clone().Obj(),
+			want:      true,
+		},
+		"delete foreign AdmissionCheck is ignored": {
+			eventKind: predicateEventDelete,
+			obj:       foreign.Clone().Obj(),
+			want:      false,
+		},
+		"generic AdmissionCheck event is ignored": {
+			eventKind: predicateEventGeneric,
+			obj:       managed.Clone().Obj(),
+			want:      false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			var got bool
+			switch tc.eventKind {
+			case predicateEventCreate:
+				got = pred.Create(event.TypedCreateEvent[*kueue.AdmissionCheck]{Object: tc.obj})
+			case predicateEventUpdate:
+				got = pred.Update(event.TypedUpdateEvent[*kueue.AdmissionCheck]{ObjectOld: tc.oldObj, ObjectNew: tc.obj})
+			case predicateEventDelete:
+				got = pred.Delete(event.TypedDeleteEvent[*kueue.AdmissionCheck]{Object: tc.obj})
+			case predicateEventGeneric:
+				got = pred.Generic(event.TypedGenericEvent[*kueue.AdmissionCheck]{Object: tc.obj})
+			default:
+				t.Fatalf("unknown eventKind %d", tc.eventKind)
+			}
+			if got != tc.want {
+				t.Errorf("workloadAdmissionCheckPredicate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMapAdmissionCheckToWorkloads(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	scheme := runtime.NewScheme()
+	if err := kueue.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add kueue scheme: %v", err)
+	}
+
+	eligiblePending := utiltesting.MakeWorkload("wl-eligible", testWorkloadNamespace).
+		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now).
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).Obj()).
+		Obj()
+	ineligible := utiltesting.MakeWorkload("wl-no-quota", testWorkloadNamespace).
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).Obj()).
+		Obj()
+	ready := utiltesting.MakeWorkload("wl-ready", testWorkloadNamespace).
+		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now).
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).State(kueue.CheckStateReady).Obj()).
+		Obj()
+	unrelated := utiltesting.MakeWorkload("wl-other", testWorkloadNamespace).
+		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now).
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(otherACName).Obj()).
+		Obj()
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&kueue.Workload{}, workloadAdmissionCheckIndexKey, indexWorkloadByAdmissionCheck).
+		WithObjects(eligiblePending, ineligible, ready, unrelated).
+		Build()
+
+	r := NewWorkloadReconciler(fakeClient, fakeClient, nil, sets.New(testGPUResourceName))
+	got := r.mapAdmissionCheckToWorkloads(t.Context(), utiltesting.MakeAdmissionCheck(string(testACName)).Obj())
+	want := []reconcile.Request{{Namespace: testWorkloadNamespace, Name: "wl-eligible"}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("mapAdmissionCheckToWorkloads() mismatch (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]reconcile.Request(nil), r.mapAdmissionCheckToWorkloads(t.Context(), nil)); diff != "" {
+		t.Errorf("mapAdmissionCheckToWorkloads(nil) mismatch (-want,+got):\n%s", diff)
 	}
 }
