@@ -18,6 +18,7 @@ package workload_test
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/component-base/metrics/testutil"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
@@ -383,6 +385,35 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 	})
 
 	ginkgo.It("recreates unactivated ComputeDomain on unlabeled RCT collision", func(ctx ginkgo.SpecContext) {
+		watchClient, err := client.NewWithWatch(testEnv.Config, client.Options{Scheme: k8sClient.Scheme()})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		cdWatch, err := watchClient.Watch(ctx, &nvv1beta1.ComputeDomainList{}, client.InNamespace(ns.Name))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		var (
+			mu         sync.Mutex
+			createdCDs []string
+			watchDone  = make(chan struct{})
+		)
+		go func() {
+			defer close(watchDone)
+			defer ginkgo.GinkgoRecover()
+			for ev := range cdWatch.ResultChan() {
+				if ev.Type != watch.Added {
+					continue
+				}
+				if cd, ok := ev.Object.(*nvv1beta1.ComputeDomain); ok {
+					mu.Lock()
+					createdCDs = append(createdCDs, cd.Name)
+					mu.Unlock()
+				}
+			}
+		}()
+		ginkgo.DeferCleanup(func() {
+			cdWatch.Stop()
+			<-watchDone
+		})
+
 		wl := utiltesting.MakeWorkload("collision-wl", ns.Name).
 			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
 			Obj()
@@ -432,6 +463,20 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 				gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, secondCD.Name),
 			)
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("verifying the controller created exactly one replacement ComputeDomain")
+		gomega.Eventually(func(g gomega.Gomega) {
+			mu.Lock()
+			got := append([]string(nil), createdCDs...)
+			mu.Unlock()
+			g.Expect(got).To(gomega.Equal([]string{firstCD.Name, secondCD.Name}))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+		gomega.Consistently(func(g gomega.Gomega) {
+			mu.Lock()
+			got := append([]string(nil), createdCDs...)
+			mu.Unlock()
+			g.Expect(got).To(gomega.Equal([]string{firstCD.Name, secondCD.Name}))
+		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("keeps duplicate managed AdmissionChecks Pending and emits Warning", func(ctx ginkgo.SpecContext) {

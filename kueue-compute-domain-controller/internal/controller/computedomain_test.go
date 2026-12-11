@@ -141,6 +141,98 @@ func TestListComputeDomainsByWorkloadUID(t *testing.T) {
 	}
 }
 
+func TestListComputeDomainsByWorkloadUIDLabel(t *testing.T) {
+	const (
+		nsA    = "ns-a"
+		nsB    = "ns-b"
+		wlUID1 = types.UID("wl-uid-1")
+		wlUID2 = types.UID("wl-uid-2")
+	)
+	errListFailed := errors.New("list failed")
+
+	allObjects := []client.Object{
+		utiltesting.MakeComputeDomain("cd-a1", nsA).WorkloadUID(wlUID1).Obj(),
+		utiltesting.MakeComputeDomain("cd-a2", nsA).WorkloadUID(wlUID1).Obj(),
+		utiltesting.MakeComputeDomain("cd-a-other-wl", nsA).WorkloadUID(wlUID2).Obj(),
+		utiltesting.MakeComputeDomain("cd-b1", nsB).WorkloadUID(wlUID1).Obj(),
+		utiltesting.MakeComputeDomain("cd-a-unmanaged", nsA).Obj(),
+	}
+
+	testCases := map[string]struct {
+		namespace string
+		uid       types.UID
+		listErr   error
+		wantNames []string
+		wantErr   error
+	}{
+		"filters ComputeDomains by namespace and workload UID": {
+			namespace: nsA,
+			uid:       wlUID1,
+			wantNames: []string{"cd-a1", "cd-a2"},
+		},
+		"returns matching ComputeDomain in another namespace": {
+			namespace: nsB,
+			uid:       wlUID1,
+			wantNames: []string{"cd-b1"},
+		},
+		"returns empty slice when no ComputeDomain matches": {
+			namespace: nsB,
+			uid:       wlUID2,
+		},
+		"wraps list error": {
+			namespace: nsA,
+			uid:       wlUID1,
+			listErr:   errListFailed,
+			wantErr:   errListFailed,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := nvv1beta1.AddToScheme(scheme); err != nil {
+				t.Fatalf("failed to add nvv1beta1 scheme: %v", err)
+			}
+
+			// Deliberately omit WithIndex to verify the uncached label-selector path.
+			fakeReader := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(allObjects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(
+						ctx context.Context,
+						c client.WithWatch,
+						list client.ObjectList,
+						opts ...client.ListOption,
+					) error {
+						if tc.listErr != nil {
+							return tc.listErr
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).
+				Build()
+
+			gotCDs, gotErr := listComputeDomainsByWorkloadUIDLabel(t.Context(), fakeReader, tc.namespace, tc.uid)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("unexpected listComputeDomainsByWorkloadUIDLabel() error (-want,+got):\n%s", diff)
+			}
+			gotNames := make([]string, 0, len(gotCDs))
+			for i := range gotCDs {
+				gotNames = append(gotNames, gotCDs[i].Name)
+			}
+			if diff := cmp.Diff(
+				tc.wantNames,
+				gotNames,
+				cmpopts.EquateEmpty(),
+				cmpopts.SortSlices(func(a, b string) bool { return a < b }),
+			); diff != "" {
+				t.Errorf("unexpected ComputeDomain names (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestDeleteActiveComputeDomains(t *testing.T) {
 	const (
 		ns      = "default"
