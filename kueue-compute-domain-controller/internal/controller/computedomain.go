@@ -105,6 +105,26 @@ func listComputeDomainsByWorkloadUID(
 	return cdList.Items, nil
 }
 
+// listComputeDomainsByWorkloadUIDUncached lists all ComputeDomains in namespace matching uid
+// using an uncached reader with a label selector (no field index).
+func listComputeDomainsByWorkloadUIDUncached(
+	ctx context.Context,
+	reader client.Reader,
+	namespace string,
+	uid types.UID,
+) ([]nvv1beta1.ComputeDomain, error) {
+	var cdList nvv1beta1.ComputeDomainList
+	if err := reader.List(
+		ctx,
+		&cdList,
+		client.InNamespace(namespace),
+		client.MatchingLabels{constants.WorkloadUIDLabel: string(uid)},
+	); err != nil {
+		return nil, fmt.Errorf("listing ComputeDomains for Workload from API server: %w", err)
+	}
+	return cdList.Items, nil
+}
+
 // deleteComputeDomain deletes cd, with a UID precondition if cd.UID is not empty.
 // It returns true if the delete request was accepted, and false and nil if cd does not exist.
 // It counts the result in computedomains_deleted_total, except NotFound and a failed UID precondition.
