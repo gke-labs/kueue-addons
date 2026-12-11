@@ -821,6 +821,14 @@ func TestCleanupReconciler(t *testing.T) {
 			wantDeleted:  true,
 			wantCounters: computeDomainCounters{DeletedSuccess: 1, OrphansCleaned: 1},
 		},
+		"missing Workload with matching OwnerReference deletes ComputeDomain without counting an orphan": {
+			objects: []client.Object{
+				baseCD.Clone().OwnerWorkload(baseWL.Clone().Obj()).Obj(),
+			},
+			timeout:      teardownTimeout,
+			wantDeleted:  true,
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
+		},
 		"NotFound on delete of orphan ComputeDomain counts nothing": {
 			objects: []client.Object{
 				baseCD.Clone().Obj(),

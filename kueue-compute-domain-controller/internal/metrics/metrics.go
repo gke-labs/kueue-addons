@@ -44,8 +44,8 @@ const (
 type OrphanType string
 
 const (
-	// OrphanTypeComputeDomain marks a managed ComputeDomain that the cleanup reconciler
-	// deleted because its owner Workload no longer exists.
+	// OrphanTypeComputeDomain marks a managed ComputeDomain whose Workload no longer exists
+	// and that has no matching OwnerReference (for example after a --cascade=orphan delete).
 	OrphanTypeComputeDomain OrphanType = "computedomain"
 )
 
@@ -93,7 +93,7 @@ Entries are only recorded for workloads that get a ComputeDomain.`,
 			Name:      "orphans_cleaned_total",
 			Help: `The total number of orphaned resources removed by the controller, per 'type'.
 The label 'type' can have the following values:
-- 'computedomain' means a managed ComputeDomain whose owner Workload no longer exists.`,
+- 'computedomain' means a managed ComputeDomain whose Workload no longer exists and that has no matching OwnerReference.`,
 		}, []string{"type", replicaRoleLabel},
 	)
 )

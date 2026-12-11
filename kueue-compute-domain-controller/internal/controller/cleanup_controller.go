@@ -27,6 +27,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -303,7 +304,9 @@ func (r *CleanupReconciler) deleteStaleComputeDomain(
 	}
 	ctrl.LoggerFrom(ctx).V(3).Info("Deleted stale ComputeDomain")
 	if wl == nil {
-		metrics.ReportOrphanCleaned(metrics.OrphanTypeComputeDomain, r.roleTracker)
+		if !hasWorkloadOwnerReference(cd) {
+			metrics.ReportOrphanCleaned(metrics.OrphanTypeComputeDomain, r.roleTracker)
+		}
 		return nil
 	}
 	if reason == staleDeleteTeardownTimeout {
@@ -323,6 +326,17 @@ func (r *CleanupReconciler) deleteStaleComputeDomain(
 	}
 	recordComputeDomainDeleted(r.recorder, wl, cd)
 	return nil
+}
+
+// hasWorkloadOwnerReference reports whether cd has an OwnerReference matching its Workload UID label.
+func hasWorkloadOwnerReference(cd *nvv1beta1.ComputeDomain) bool {
+	workloadUID := cd.Labels[constants.WorkloadUIDLabel]
+	if workloadUID == "" {
+		return false
+	}
+	return slices.ContainsFunc(cd.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return string(ref.UID) == workloadUID
+	})
 }
 
 // mapWorkloadToComputeDomains enqueues all active managed ComputeDomain objects

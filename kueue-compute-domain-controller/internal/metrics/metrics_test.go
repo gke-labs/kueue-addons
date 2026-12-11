@@ -301,7 +301,7 @@ computedomain_controller_computedomains_created_total{replica_role="leader",resu
 # HELP computedomain_controller_computedomains_deleted_total The total number of attempts to delete a ComputeDomain.\nThe label 'result' can have the following values:\n- 'success' means that the delete request was accepted.\n- 'error' means that the delete request failed.
 # TYPE computedomain_controller_computedomains_deleted_total counter
 computedomain_controller_computedomains_deleted_total{replica_role="leader",result="error"} 1
-# HELP computedomain_controller_orphans_cleaned_total The total number of orphaned resources removed by the controller, per 'type'.\nThe label 'type' can have the following values:\n- 'computedomain' means a managed ComputeDomain whose owner Workload no longer exists.
+# HELP computedomain_controller_orphans_cleaned_total The total number of orphaned resources removed by the controller, per 'type'.\nThe label 'type' can have the following values:\n- 'computedomain' means a managed ComputeDomain whose Workload no longer exists and that has no matching OwnerReference.
 # TYPE computedomain_controller_orphans_cleaned_total counter
 computedomain_controller_orphans_cleaned_total{replica_role="leader",type="computedomain"} 1
 `

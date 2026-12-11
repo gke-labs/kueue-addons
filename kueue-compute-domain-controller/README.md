@@ -105,13 +105,13 @@ To scrape them with the Prometheus Operator, uncomment the `[PROMETHEUS]` sectio
 | `computedomain_controller_computedomains_deleted_total` | Counter | Attempts to delete a ComputeDomain. | `result`: possible values are `success` or `error`<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 | `computedomain_controller_active_computedomains` | Gauge | Managed ComputeDomains that exist and are not being deleted. | `replica_role`: one of `leader`, `follower`, or `standalone` |
 | `computedomain_controller_admission_check_wait_time_seconds` | Histogram | Time that the AdmissionCheck of a Workload with reserved quota is Pending. | `replica_role`: one of `leader`, `follower`, or `standalone` |
-| `computedomain_controller_orphans_cleaned_total` | Counter | ComputeDomains that the controller deleted because their Workload no longer exists. | `type`: the kind of orphan, only `computedomain` at this time<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
+| `computedomain_controller_orphans_cleaned_total` | Counter | ComputeDomains that the controller deleted because their Workload no longer exists and they had no matching OwnerReference. | `type`: the kind of orphan, only `computedomain` at this time<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 
 The names, the `replica_role` label and the histogram buckets follow the Kueue conventions. See the [Kueue metrics reference](https://kueue.sigs.k8s.io/docs/reference/metrics/) and [Setup Prometheus](https://kueue.sigs.k8s.io/docs/tasks/manage/observability/setup_prometheus/).
 
 Alert recommendations (adjust the thresholds to your cluster):
 
-- Orphans continue to appear: `sum(rate(computedomain_controller_orphans_cleaned_total[30m])) > 0` for 1 hour. One orphan is normal when a user deletes a Workload while its Pods run.
+- Orphans continue to appear: `sum(rate(computedomain_controller_orphans_cleaned_total[30m])) > 0` for 1 hour.
 - Create requests fail: `sum(rate(computedomain_controller_computedomains_created_total{result="error"}[15m])) / sum(rate(computedomain_controller_computedomains_created_total[15m])) > 0.1`. Use the same query with `computedomain_controller_computedomains_deleted_total` for delete requests.
 - The admission check is slow: `histogram_quantile(0.95, sum by (le) (rate(computedomain_controller_admission_check_wait_time_seconds_bucket[30m]))) > 80`.
 
