@@ -75,9 +75,9 @@ test-integration: manifests generate fmt vet kustomize setup-envtest ## Run inte
 # - KUBECTL_KUBERC=true
 KIND_CLUSTER ?= kueue-compute-domain-test-e2e
 KIND_CONFIG ?= test/e2e/config/kind-config.yaml
-KIND_NODE_IMAGE ?= kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+KIND_NODE_IMAGE ?= kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 
-MOKKA_CHART ?= oci://ghcr.io/nvidia/k8s-test-infra/chart/nvml-mock
+MOKKA_CHART ?= oci://ghcr.io/nvidia/k8s-test-infra/chart/nvml-mock@sha256:f7e6c83e525a7a6f759815df02e8e3a175a98b7f184fd2143f7c659866fbcc54
 MOKKA_CHART_VERSION ?= 0.9.0
 MOKKA_NAMESPACE := mokka
 MOKKA_RELEASE := nvml-mock

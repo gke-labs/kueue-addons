@@ -14,6 +14,10 @@
 
 # Mokka (nvml-mock) Helm values for two simulated GB200 racks (4 GPUs/worker).
 # Matches the worker names and nodeSelector label in test/e2e/config/kind-config.yaml.
+image:
+  # Pin ghcr.io/nvidia/nvml-mock:0.9.0 multi-arch manifest list digest.
+  digest: "sha256:48e64df809f095374c6d4d7313a767a8408bc028335b7597376336f0ff4bd9c0"
+
 gpu:
   profile: gb200
 
