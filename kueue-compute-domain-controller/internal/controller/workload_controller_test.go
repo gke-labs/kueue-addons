@@ -74,34 +74,38 @@ const (
 	cdUID2                    = types.UID("cd-uid-2")
 	collidingSuffix           = "s1111"
 	testTrainerContainer      = "trainer"
+	staleWaitingMessage       = "stale waiting message"
 	wantDuplicateWarningEvent = "Warning DuplicateAdmissionChecks Workload has 2 AdmissionChecks managed by kueue-addons.gke.io/compute-domain; at most one is supported"
 )
 
 type workloadReconcilerTestCase struct {
-	workload               *kueue.Workload
-	requestKey             types.NamespacedName
-	admissionChecks        []*kueue.AdmissionCheck
-	computeDomains         []*nvv1beta1.ComputeDomain
-	claimTemplates         []*resourcev1.ResourceClaimTemplate
-	apiReaderOnlyTemplates []*resourcev1.ResourceClaimTemplate
-	managedResources       sets.Set[corev1.ResourceName]
-	suffixes               []string
-	cdCreateErr            error
-	cdDeleteErr            error
-	cdPatchErr             error
-	statusApplyErr         error
-	wantResult             ctrl.Result
-	wantErr                error
-	wantChecks             []kueue.AdmissionCheckState
-	wantComputeDomains     []*nvv1beta1.ComputeDomain
-	wantEvents             []string
-	wantWriteOrder         []string
-	wantStatusApplyCount   int
-	wantAPIReaderGetCount  *int
-	wantCDPatchHasRV       bool
-	wantAppliedCheckNames  []kueue.AdmissionCheckReference
-	wantFieldOwners        []string
-	wantCounters           computeDomainCounters
+	workload                    *kueue.Workload
+	requestKey                  types.NamespacedName
+	admissionChecks             []*kueue.AdmissionCheck
+	computeDomains              []*nvv1beta1.ComputeDomain
+	apiReaderOnlyComputeDomains []*nvv1beta1.ComputeDomain
+	claimTemplates              []*resourcev1.ResourceClaimTemplate
+	apiReaderOnlyTemplates      []*resourcev1.ResourceClaimTemplate
+	managedResources            sets.Set[corev1.ResourceName]
+	suffixes                    []string
+	cdCreateErr                 error
+	cdDeleteErr                 error
+	cdPatchErr                  error
+	statusApplyErr              error
+	apiReaderListErr            error
+	wantResult                  ctrl.Result
+	wantErr                     error
+	wantChecks                  []kueue.AdmissionCheckState
+	wantComputeDomains          []*nvv1beta1.ComputeDomain
+	wantEvents                  []string
+	wantWriteOrder              []string
+	wantStatusApplyCount        int
+	wantAPIReaderGetCount       *int
+	wantAPIReaderListCount      *int
+	wantCDPatchHasRV            bool
+	wantAppliedCheckNames       []kueue.AdmissionCheckReference
+	wantFieldOwners             []string
+	wantCounters                computeDomainCounters
 	// wantWaitTimeCount and wantWaitTimeSum are the number and the sum, in seconds,
 	// of the samples that the case adds to the AdmissionCheck wait time histogram.
 	wantWaitTimeCount uint64
@@ -117,6 +121,7 @@ func TestWorkloadReconciler(t *testing.T) {
 	errCreateFailed := errors.New("computedomain create failed")
 	errDeleteFailed := errors.New("computedomain delete failed")
 	errPatchFailed := errors.New("computedomain patch failed")
+	errCDListFailed := errors.New("apireader computedomain list failed")
 	errApplyConflict := apierrors.NewConflict(
 		schema.GroupResource{Group: kueue.SchemeGroupVersion.Group, Resource: "workloads"},
 		testWorkloadName,
@@ -566,9 +571,10 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantEvents: []string{
 				"Normal ComputeDomainCreated Created ComputeDomain " + testComputeDomainName,
 			},
-			wantStatusApplyCount:  0,
-			wantAPIReaderGetCount: new(1),
-			wantCounters:          computeDomainCounters{CreatedSuccess: 1},
+			wantStatusApplyCount:   0,
+			wantAPIReaderGetCount:  new(1),
+			wantAPIReaderListCount: new(1),
+			wantCounters:           computeDomainCounters{CreatedSuccess: 1},
 		},
 		"ComputeDomain create error is returned with Warning event and error count": {
 			workload:        baseWL.Clone().Obj(),
@@ -581,9 +587,60 @@ func TestWorkloadReconciler(t *testing.T) {
 				`Warning ComputeDomainCreateFailed Failed to create ComputeDomain: creating ComputeDomain "` +
 					testComputeDomainName + `": computedomain create failed`,
 			},
-			wantStatusApplyCount:  0,
-			wantAPIReaderGetCount: new(1),
-			wantCounters:          computeDomainCounters{CreatedError: 1},
+			wantStatusApplyCount:   0,
+			wantAPIReaderGetCount:  new(1),
+			wantAPIReaderListCount: new(1),
+			wantCounters:           computeDomainCounters{CreatedError: 1},
+		},
+		"creates ComputeDomain and replaces a stale message": {
+			workload: baseWL.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            staleWaitingMessage,
+				}).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			suffixes:        []string{"new99"},
+			wantResult:      ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            `Waiting for ResourceClaimTemplate "train-new99"`,
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-new99", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
+			},
+			wantEvents: []string{
+				"Normal ComputeDomainCreated Created ComputeDomain train-new99",
+			},
+			wantStatusApplyCount:   1,
+			wantAPIReaderListCount: new(1),
+			wantCounters:           computeDomainCounters{CreatedSuccess: 1},
+		},
+		"ComputeDomain that the cache does not show yet blocks a second creation": {
+			workload:                    baseWL.Clone().Obj(),
+			admissionChecks:             []*kueue.AdmissionCheck{managedAC},
+			apiReaderOnlyComputeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantResult:                  ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
+			wantChecks:                  []kueue.AdmissionCheckState{pendingCheck},
+			wantStatusApplyCount:        0,
+			wantAPIReaderGetCount:       new(0),
+			wantAPIReaderListCount:      new(1),
+		},
+		"uncached ComputeDomain list error is returned": {
+			workload:               baseWL.Clone().Obj(),
+			admissionChecks:        []*kueue.AdmissionCheck{managedAC},
+			apiReaderListErr:       errCDListFailed,
+			wantErr:                errCDListFailed,
+			wantChecks:             []kueue.AdmissionCheckState{pendingCheck},
+			wantStatusApplyCount:   0,
+			wantAPIReaderGetCount:  new(0),
+			wantAPIReaderListCount: new(1),
 		},
 		"retries candidate suffixes on uncached ResourceClaimTemplate and ComputeDomain collisions": {
 			workload:        baseWL.Clone().Obj(),
@@ -626,14 +683,15 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantCounters:          computeDomainCounters{CreatedError: 1},
 		},
 		"existing unactivated ComputeDomain before claim template timeout skips status write and uncached APIReader get": {
-			workload:              baseWL.Clone().Obj(),
-			admissionChecks:       []*kueue.AdmissionCheck{managedAC},
-			computeDomains:        []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
-			wantResult:            ctrl.Result{RequeueAfter: 20 * time.Second},
-			wantChecks:            []kueue.AdmissionCheckState{pendingCheck},
-			wantComputeDomains:    []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
-			wantStatusApplyCount:  0,
-			wantAPIReaderGetCount: new(0),
+			workload:               baseWL.Clone().Obj(),
+			admissionChecks:        []*kueue.AdmissionCheck{managedAC},
+			computeDomains:         []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantResult:             ctrl.Result{RequeueAfter: 20 * time.Second},
+			wantChecks:             []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:     []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantStatusApplyCount:   0,
+			wantAPIReaderGetCount:  new(0),
+			wantAPIReaderListCount: new(0),
 		},
 		"missing ResourceClaimTemplate after claim template timeout keeps the fallback timer on status conflict": {
 			workload:        baseWL.Clone().Obj(),
@@ -794,7 +852,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			wantStatusApplyCount: 0,
 		},
-		"post-create ResourceClaimTemplate with different ComputeDomain UID deletes unactivated ComputeDomain and retries": {
+		"post-create ResourceClaimTemplate with different ComputeDomain UID deletes unactivated ComputeDomain": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
@@ -804,20 +862,17 @@ func TestWorkloadReconciler(t *testing.T) {
 					WorkloadTarget().
 					Obj(),
 			},
-			suffixes:   []string{"fresh"},
-			wantResult: ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
-			wantChecks: []kueue.AdmissionCheckState{pendingCheck},
-			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				utiltesting.MakeComputeDomain("train-fresh", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
-			},
+			wantResult:         ctrl.Result{},
+			wantChecks:         []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains: nil,
 			wantEvents: []string{
 				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
-				"Normal ComputeDomainCreated Created ComputeDomain train-fresh",
 			},
-			wantStatusApplyCount: 0,
-			wantCounters:         computeDomainCounters{CreatedSuccess: 1, DeletedSuccess: 1},
+			wantStatusApplyCount:   0,
+			wantAPIReaderListCount: new(0),
+			wantCounters:           computeDomainCounters{DeletedSuccess: 1},
 		},
-		"post-create unlabeled user ResourceClaimTemplate after grace window deletes unactivated ComputeDomain and replaces stale message": {
+		"post-create unlabeled user ResourceClaimTemplate after grace window deletes unactivated ComputeDomain": {
 			workload: baseWL.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               testACName,
@@ -831,33 +886,30 @@ func TestWorkloadReconciler(t *testing.T) {
 			apiReaderOnlyTemplates: []*resourcev1.ResourceClaimTemplate{
 				utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).Obj(),
 			},
-			suffixes:   []string{"new99"},
-			wantResult: ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
+			wantResult: ctrl.Result{},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
 					State:              kueue.CheckStatePending,
 					LastTransitionTime: transitionTime,
-					Message:            `Waiting for ResourceClaimTemplate "train-new99"`,
+					Message:            `ResourceClaimTemplate "` + testComputeDomainName + `" for ComputeDomain "` + testComputeDomainName + `" has not been created yet`,
 				},
 			},
-			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				utiltesting.MakeComputeDomain("train-new99", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
-			},
+			wantComputeDomains: nil,
 			wantEvents: []string{
 				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
-				"Normal ComputeDomainCreated Created ComputeDomain train-new99",
 			},
-			wantStatusApplyCount: 1,
-			wantCounters:         computeDomainCounters{CreatedSuccess: 1, DeletedSuccess: 1},
+			wantStatusApplyCount:   0,
+			wantAPIReaderListCount: new(0),
+			wantCounters:           computeDomainCounters{DeletedSuccess: 1},
 		},
-		"deleting ResourceClaimTemplate with matching UID deletes unactivated ComputeDomain and recreates": {
+		"deleting ResourceClaimTemplate with matching UID deletes unactivated ComputeDomain": {
 			workload: baseWL.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               testACName,
 					State:              kueue.CheckStatePending,
 					LastTransitionTime: transitionTime,
-					Message:            "stale waiting message",
+					Message:            staleWaitingMessage,
 				}).
 				Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
@@ -865,25 +917,22 @@ func TestWorkloadReconciler(t *testing.T) {
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{
 				baseRCT.Clone().Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
 			},
-			suffixes:   []string{"recreated"},
-			wantResult: ctrl.Result{RequeueAfter: defaultClaimTemplateTimeout},
+			wantResult: ctrl.Result{},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
 					State:              kueue.CheckStatePending,
 					LastTransitionTime: transitionTime,
-					Message:            `Waiting for ResourceClaimTemplate "train-recreated"`,
+					Message:            staleWaitingMessage,
 				},
 			},
-			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				utiltesting.MakeComputeDomain("train-recreated", testWorkloadNamespace).OwnerWorkload(baseWL.Obj()).Obj(),
-			},
+			wantComputeDomains: nil,
 			wantEvents: []string{
 				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
-				"Normal ComputeDomainCreated Created ComputeDomain train-recreated",
 			},
-			wantStatusApplyCount: 1,
-			wantCounters:         computeDomainCounters{CreatedSuccess: 1, DeletedSuccess: 1},
+			wantStatusApplyCount:   0,
+			wantAPIReaderListCount: new(0),
+			wantCounters:           computeDomainCounters{DeletedSuccess: 1},
 		},
 		"managed admission check with parameters keeps check Pending and deletes unactivated ComputeDomain": {
 			workload: baseWL.Clone().Obj(),
@@ -966,13 +1015,14 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("100").Obj(),
 			},
-			wantWriteOrder:        []string{testWriteOpPatchCD, testWriteOpApplyStatus},
-			wantStatusApplyCount:  1,
-			wantAPIReaderGetCount: new(0),
-			wantCDPatchHasRV:      true,
-			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
-			wantWaitTimeCount:     1,
-			wantWaitTimeSum:       10,
+			wantWriteOrder:         []string{testWriteOpPatchCD, testWriteOpApplyStatus},
+			wantStatusApplyCount:   1,
+			wantAPIReaderGetCount:  new(0),
+			wantAPIReaderListCount: new(0),
+			wantCDPatchHasRV:       true,
+			wantAppliedCheckNames:  []kueue.AdmissionCheckReference{testACName},
+			wantWaitTimeCount:      1,
+			wantWaitTimeSum:        10,
 		},
 		"ComputeDomain already activated for current Workload ResourceVersion resumes markCheckReady without re-patching": {
 			workload:        baseWL.Clone().Obj(),
@@ -1086,9 +1136,10 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("100").Obj(),
 			},
-			wantWriteOrder:       []string{testWriteOpPatchCD, testWriteOpApplyStatus},
-			wantStatusApplyCount: 1,
-			wantCDPatchHasRV:     true,
+			wantWriteOrder:         []string{testWriteOpPatchCD, testWriteOpApplyStatus},
+			wantStatusApplyCount:   1,
+			wantAPIReaderListCount: new(0),
+			wantCDPatchHasRV:       true,
 		},
 		"Workload deleted concurrently during status apply is ignored": {
 			workload:        baseWL.Clone().Obj(),
@@ -1100,9 +1151,10 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("100").Obj(),
 			},
-			wantWriteOrder:       []string{testWriteOpPatchCD, testWriteOpApplyStatus},
-			wantStatusApplyCount: 1,
-			wantCDPatchHasRV:     true,
+			wantWriteOrder:         []string{testWriteOpPatchCD, testWriteOpApplyStatus},
+			wantStatusApplyCount:   1,
+			wantAPIReaderListCount: new(0),
+			wantCDPatchHasRV:       true,
 		},
 	}
 
@@ -1114,15 +1166,16 @@ func TestWorkloadReconciler(t *testing.T) {
 }
 
 type reconcileWriteTracker struct {
-	mu                sync.Mutex
-	statusApply       utiltesting.StatusApplyRecorder[*kueueac.WorkloadApplyConfiguration]
-	cdCreateErr       error
-	cdDeleteErr       error
-	cdPatchErr        error
-	writeOrder        []string
-	apiReaderGetCount int
-	cdPatchHasRV      bool
-	cdPatchMissingRV  bool
+	mu                 sync.Mutex
+	statusApply        utiltesting.StatusApplyRecorder[*kueueac.WorkloadApplyConfiguration]
+	cdCreateErr        error
+	cdDeleteErr        error
+	cdPatchErr         error
+	writeOrder         []string
+	apiReaderGetCount  int
+	apiReaderListCount int
+	cdPatchHasRV       bool
+	cdPatchMissingRV   bool
 }
 
 func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Funcs {
@@ -1228,6 +1281,20 @@ func (tr *reconcileWriteTracker) buildClients(t *testing.T, tc workloadReconcile
 				tr.mu.Unlock()
 				return c.Get(ctx, key, obj, opts...)
 			},
+			List: func(
+				ctx context.Context,
+				c client.WithWatch,
+				list client.ObjectList,
+				opts ...client.ListOption,
+			) error {
+				tr.mu.Lock()
+				tr.apiReaderListCount++
+				tr.mu.Unlock()
+				if tc.apiReaderListErr != nil {
+					return tc.apiReaderListErr
+				}
+				return c.List(ctx, list, opts...)
+			},
 		})
 
 	var cachedObjs []client.Object
@@ -1256,6 +1323,9 @@ func (tr *reconcileWriteTracker) buildClients(t *testing.T, tc workloadReconcile
 	}
 	for _, rct := range tc.apiReaderOnlyTemplates {
 		apiReaderBuilder = apiReaderBuilder.WithObjects(rct.DeepCopyObject().(client.Object))
+	}
+	for _, cd := range tc.apiReaderOnlyComputeDomains {
+		apiReaderBuilder = apiReaderBuilder.WithObjects(cd.DeepCopyObject().(client.Object))
 	}
 
 	return cachedBuilder.Build(), apiReaderBuilder.Build()
@@ -1400,6 +1470,11 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 	if tc.wantAPIReaderGetCount != nil {
 		if diff := cmp.Diff(*tc.wantAPIReaderGetCount, tracker.apiReaderGetCount); diff != "" {
 			t.Errorf("unexpected uncached APIReader Get count (-want,+got):\n%s", diff)
+		}
+	}
+	if tc.wantAPIReaderListCount != nil {
+		if diff := cmp.Diff(*tc.wantAPIReaderListCount, tracker.apiReaderListCount); diff != "" {
+			t.Errorf("unexpected uncached APIReader List count (-want,+got):\n%s", diff)
 		}
 	}
 	if tc.wantCDPatchHasRV && (!tracker.cdPatchHasRV || tracker.cdPatchMissingRV) {

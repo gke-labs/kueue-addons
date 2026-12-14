@@ -250,8 +250,27 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, nil
 	}
 
-	if _, err := r.createComputeDomain(ctx, wl); err != nil {
+	// The cache can miss a ComputeDomain that this reconciler just created.
+	// This direct API read prevents a duplicate.
+	uncachedCDs, err := listComputeDomainsByWorkloadUIDLabel(ctx, r.apiReader, wl.Namespace, wl.UID)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if len(uncachedCDs) > 0 {
+		log.V(3).Info("ComputeDomain already exists in API server before cache sync, deferring creation", "computeDomain", uncachedCDs[0].Name)
+		// The watch event triggers the next reconcile. claimTemplateTimeout is a fallback.
+		return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
+	}
+
+	cd, err := r.createComputeDomain(ctx, wl)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if check.Message != "" {
+		msg := fmt.Sprintf("Waiting for ResourceClaimTemplate %q", cd.Name)
+		if _, err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 }
@@ -429,7 +448,8 @@ func (r *WorkloadReconciler) createComputeDomainWithUniqueName(
 }
 
 // reconcileClaimTemplate verifies the driver-created ResourceClaimTemplate for cd,
-// recreating cd on name collision or activating it and marking the check Ready once valid.
+// deleting cd on name collision or template deletion (so a subsequent reconcile creates
+// the replacement), or activating it and marking the check Ready once valid.
 func (r *WorkloadReconciler) reconcileClaimTemplate(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -456,14 +476,14 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 	if uidMismatch || !rct.DeletionTimestamp.IsZero() {
 		if uidMismatch {
 			log.V(3).Info(
-				"ResourceClaimTemplate UID does not match ComputeDomain, recreating with new name",
+				"ResourceClaimTemplate UID does not match ComputeDomain, deleting unactivated ComputeDomain",
 				"computeDomain", cd.Name,
 				"expectedUID", cd.UID,
 				"actualUID", rctUID,
 			)
 		} else {
 			log.V(3).Info(
-				"ResourceClaimTemplate is in deletion, recreating ComputeDomain with new name",
+				"ResourceClaimTemplate is in deletion, deleting unactivated ComputeDomain",
 				"computeDomain", cd.Name,
 				"claimTemplate", rct.Name,
 			)
@@ -472,17 +492,9 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 		if err := deleteActiveComputeDomains(ctx, r.client, r.recorder, wl, targets, "unactivated", r.roleTracker); err != nil {
 			return ctrl.Result{}, err
 		}
-		replacement, err := r.createComputeDomain(ctx, wl)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if check.Message != "" {
-			msg := fmt.Sprintf("Waiting for ResourceClaimTemplate %q", replacement.Name)
-			if _, err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
+		// Let the subsequent reconcile (triggered by the ComputeDomain Update/Delete watch
+		// event passing computeDomainPredicate) create the replacement once deletion clears the cache.
+		return ctrl.Result{}, nil
 	}
 
 	if err := r.activateAndMarkReady(ctx, wl, check, cd, selectedPodSets); err != nil {
@@ -881,7 +893,7 @@ func resourceClaimTemplatePredicate() predicate.TypedPredicate[*resourcev1.Resou
 			oldRelevant := isRelevant(e.ObjectOld)
 			if !isRelevant(e.ObjectNew) {
 				// Wake up immediately when an active relevant template enters deletion so
-				// reconcileClaimTemplate can recreate the ComputeDomain without waiting
+				// reconcileClaimTemplate can delete the ComputeDomain without waiting
 				// for claimTemplateTimeout.
 				return oldRelevant && !e.ObjectNew.DeletionTimestamp.IsZero()
 			}
