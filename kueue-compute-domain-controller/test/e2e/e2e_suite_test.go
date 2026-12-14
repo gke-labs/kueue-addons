@@ -44,6 +44,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	jobset "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/test/utils"
@@ -175,6 +176,7 @@ func initK8sClient() {
 	ExpectWithOffset(1, clientgoscheme.AddToScheme(scheme)).To(Succeed())
 	ExpectWithOffset(1, kueue.AddToScheme(scheme)).To(Succeed())
 	ExpectWithOffset(1, nvv1beta1.AddToScheme(scheme)).To(Succeed())
+	ExpectWithOffset(1, jobset.AddToScheme(scheme)).To(Succeed())
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to create Kubernetes client")

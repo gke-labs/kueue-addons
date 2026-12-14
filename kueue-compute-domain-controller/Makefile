@@ -87,7 +87,9 @@ DRA_DRIVER_NAMESPACE := nvidia-dra-driver-gpu
 DRA_DRIVER_RELEASE := nvidia-dra-driver
 DRA_DRIVER_VALUES ?= test/e2e/config/dra-driver-values.yaml
 
-JOBSET_VERSION ?= v0.13.1
+JOBSET_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/jobset)'; \
+  [ -n "$$v" ] || { echo "Set JOBSET_VERSION manually (jobset replace has no tag)" >&2; exit 1; }; \
+  printf '%s\n' "$$v")
 JOBSET_MANIFESTS_URL ?= https://github.com/kubernetes-sigs/jobset/releases/download/$(JOBSET_VERSION)/manifests.yaml
 JOBSET_NAMESPACE := jobset-system
 

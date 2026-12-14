@@ -47,6 +47,55 @@ func (w *ResourceFlavorWrapper) Obj() *kueue.ResourceFlavor {
 	return &w.ResourceFlavor
 }
 
+// NodeLabel sets a node label selector entry on spec.nodeLabels.
+func (w *ResourceFlavorWrapper) NodeLabel(key, value string) *ResourceFlavorWrapper {
+	if w.Spec.NodeLabels == nil {
+		w.Spec.NodeLabels = make(map[string]string, 1)
+	}
+	w.Spec.NodeLabels[key] = value
+	return w
+}
+
+// TopologyName sets spec.topologyName for Topology-Aware Scheduling.
+func (w *ResourceFlavorWrapper) TopologyName(name kueue.TopologyReference) *ResourceFlavorWrapper {
+	w.Spec.TopologyName = &name
+	return w
+}
+
+// TopologyWrapper wraps a kueue.Topology for constructing TAS test fixtures.
+type TopologyWrapper struct {
+	kueue.Topology
+}
+
+// MakeTopology returns a new TopologyWrapper with the given name.
+func MakeTopology(name string) *TopologyWrapper {
+	return &TopologyWrapper{
+		Name: name,
+	}
+}
+
+// Clone returns a deep copy of the wrapper so test cases can diverge from a shared base safely.
+func (w *TopologyWrapper) Clone() *TopologyWrapper {
+	return &TopologyWrapper{
+		Topology: *w.DeepCopy(),
+	}
+}
+
+// Obj returns the underlying Topology object.
+func (w *TopologyWrapper) Obj() *kueue.Topology {
+	return &w.Topology
+}
+
+// Levels sets spec.levels from the given node label keys in order from coarsest to finest.
+func (w *TopologyWrapper) Levels(nodeLabels ...string) *TopologyWrapper {
+	levels := make([]kueue.TopologyLevel, 0, len(nodeLabels))
+	for _, label := range nodeLabels {
+		levels = append(levels, kueue.TopologyLevel{NodeLabel: label})
+	}
+	w.Spec.Levels = levels
+	return w
+}
+
 // FlavorQuotasWrapper wraps a kueue.FlavorQuotas for constructing ClusterQueue resource groups.
 type FlavorQuotasWrapper struct {
 	kueue.FlavorQuotas

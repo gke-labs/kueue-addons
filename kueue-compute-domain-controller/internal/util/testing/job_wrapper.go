@@ -17,6 +17,8 @@ limitations under the License.
 package testing
 
 import (
+	"slices"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -105,5 +107,41 @@ func (w *JobWrapper) InitContainer(name string, requests, limits corev1.Resource
 			Limits:   limits,
 		},
 	})
+	return w
+}
+
+// PodAnnotation sets an annotation on spec.template.metadata.annotations.
+func (w *JobWrapper) PodAnnotation(key, value string) *JobWrapper {
+	if w.Spec.Template.Annotations == nil {
+		w.Spec.Template.Annotations = make(map[string]string, 1)
+	}
+	w.Spec.Template.Annotations[key] = value
+	return w
+}
+
+// TerminationGracePeriod sets spec.template.spec.terminationGracePeriodSeconds.
+func (w *JobWrapper) TerminationGracePeriod(seconds int64) *JobWrapper {
+	w.Spec.Template.Spec.TerminationGracePeriodSeconds = &seconds
+	return w
+}
+
+// Image sets the image of every init container and container already added to the Job template.
+func (w *JobWrapper) Image(image string) *JobWrapper {
+	for _, containers := range [][]corev1.Container{
+		w.Spec.Template.Spec.InitContainers,
+		w.Spec.Template.Spec.Containers,
+	} {
+		for i := range containers {
+			containers[i].Image = image
+		}
+	}
+	return w
+}
+
+// Command sets the command of every container already added to the Job template.
+func (w *JobWrapper) Command(command ...string) *JobWrapper {
+	for i := range w.Spec.Template.Spec.Containers {
+		w.Spec.Template.Spec.Containers[i].Command = slices.Clone(command)
+	}
 	return w
 }
