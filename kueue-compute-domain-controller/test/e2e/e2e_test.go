@@ -1394,7 +1394,8 @@ var _ = Describe("Manager", Ordered, func() {
 			unmanagedCD := utiltesting.MakeComputeDomain("unmanaged-cd-e2e", ns.Name).Obj()
 			Expect(k8sClient.Create(ctx, unmanagedCD)).To(Succeed())
 			DeferCleanup(func(ctx SpecContext) {
-				utils.ExpectObjectToBeDeleted(ctx, k8sClient, unmanagedCD, true)
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, unmanagedCD))).To(Succeed())
+				expectComputeDomainTornDown(ctx, unmanagedCD)
 			})
 
 			By("creating an orphan candidate ComputeDomain so the DRA driver attaches its finalizer, RCT, and IMEX DaemonSet")
@@ -1410,16 +1411,16 @@ var _ = Describe("Manager", Ordered, func() {
 
 					gotRCT := &resourcev1.ResourceClaimTemplate{}
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), gotRCT)).To(Succeed())
-				}
 
-				dsList := &appsv1.DaemonSetList{}
-				g.Expect(k8sClient.List(
-					ctx, dsList,
-					client.InNamespace(draDriverNamespace),
-					client.MatchingLabels{constants.DriverComputeDomainLabel: orphanUID},
-				)).To(Succeed())
-				g.Expect(dsList.Items).To(HaveLen(1))
-			}).Should(Succeed())
+					dsList := &appsv1.DaemonSetList{}
+					g.Expect(k8sClient.List(
+						ctx, dsList,
+						client.InNamespace(draDriverNamespace),
+						client.MatchingLabels{constants.DriverComputeDomainLabel: string(cd.UID)},
+					)).To(Succeed())
+					g.Expect(dsList.Items).To(HaveLen(1))
+				}
+			}).WithContext(ctx).Should(Succeed())
 
 			By("injecting a dangling ComputeDomain label on the worker node and marking the ComputeDomain as orphaned")
 			Eventually(func(g Gomega) {
@@ -1447,7 +1448,7 @@ var _ = Describe("Manager", Ordered, func() {
 			By("verifying CleanupReconciler and the DRA driver remove the orphan CR, RCT, DaemonSet, and node label")
 			expectComputeDomainTornDown(ctx, orphanCD, targetNodeName)
 
-			By("verifying CleanupReconciler leaves the unmanaged ComputeDomain and its ResourceClaimTemplate untouched")
+			By("verifying CleanupReconciler leaves the unmanaged ComputeDomain, its RCT, and its IMEX DaemonSet untouched")
 			Consistently(func(g Gomega) {
 				gotCD := &nvv1beta1.ComputeDomain{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unmanagedCD), gotCD)).To(Succeed())
@@ -1457,6 +1458,15 @@ var _ = Describe("Manager", Ordered, func() {
 				gotRCT := &resourcev1.ResourceClaimTemplate{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unmanagedCD), gotRCT)).To(Succeed())
 				g.Expect(gotRCT.DeletionTimestamp).To(BeNil())
+
+				dsList := &appsv1.DaemonSetList{}
+				g.Expect(k8sClient.List(
+					ctx, dsList,
+					client.InNamespace(draDriverNamespace),
+					client.MatchingLabels{constants.DriverComputeDomainLabel: string(unmanagedCD.UID)},
+				)).To(Succeed())
+				g.Expect(dsList.Items).To(HaveLen(1))
+				g.Expect(dsList.Items[0].DeletionTimestamp).To(BeNil())
 			}, 5*time.Second, 500*time.Millisecond).WithContext(ctx).Should(Succeed())
 
 			By("injecting a standalone dangling ComputeDomain node label with no ComputeDomain CR")
@@ -1662,6 +1672,7 @@ var _ = Describe("Manager", Ordered, func() {
 							}))
 							node := &corev1.Node{}
 							g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, node)).To(Succeed())
+							g.Expect(node.Labels).To(HaveKeyWithValue(gpuCliqueLabelKey, Not(BeEmpty())))
 							g.Expect(node.Labels).To(HaveKeyWithValue(constants.DriverComputeDomainLabel, string(cds[i].UID)))
 							podNames = append(podNames, pod.Name)
 							nodesSet.Insert(pod.Spec.NodeName)
@@ -1669,6 +1680,19 @@ var _ = Describe("Manager", Ordered, func() {
 						}
 						g.Expect(nodesSet).To(HaveLen(2))
 						g.Expect(cliqueSet).To(HaveLen(1))
+						targetClique := cliqueSet.UnsortedList()[0]
+
+						gotCD := &nvv1beta1.ComputeDomain{}
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cds[i]), gotCD)).To(Succeed())
+						g.Expect(gotCD.Status.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
+						g.Expect(gotCD.Status.Nodes).To(HaveLen(2))
+						cdNodeNames := make([]string, 0, len(gotCD.Status.Nodes))
+						for _, cdNode := range gotCD.Status.Nodes {
+							g.Expect(cdNode.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
+							g.Expect(cdNode.CliqueID).To(Equal(targetClique))
+							cdNodeNames = append(cdNodeNames, cdNode.Name)
+						}
+						g.Expect(cdNodeNames).To(ConsistOf(nodesSet.UnsortedList()))
 
 						dsList := &appsv1.DaemonSetList{}
 						g.Expect(k8sClient.List(
@@ -1680,7 +1704,7 @@ var _ = Describe("Manager", Ordered, func() {
 						g.Expect(dsList.Items[0].Status.DesiredNumberScheduled).To(Equal(int32(2)))
 						g.Expect(dsList.Items[0].Status.NumberReady).To(Equal(int32(2)))
 
-						cliques[i] = cliqueSet.UnsortedList()[0]
+						cliques[i] = targetClique
 						pods[i] = podNames
 						nodes[i] = nodesSet
 					}
@@ -1696,6 +1720,9 @@ var _ = Describe("Manager", Ordered, func() {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: podName}, pod)).To(Succeed())
 						if pod.Status.Phase == corev1.PodSucceeded {
 							return
+						}
+						if pod.Status.Phase == corev1.PodFailed {
+							StopTrying(fmt.Sprintf("Pod %s entered terminal phase %s", podName, pod.Status.Phase)).Now()
 						}
 						cmd := exec.CommandContext(ctx, "kubectl", "exec", "-n", ns.Name, podName,
 							"-c", trainerContainerName, "--", "kill", "-TERM", "1")
