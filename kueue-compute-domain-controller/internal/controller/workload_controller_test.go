@@ -1228,14 +1228,8 @@ func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Func
 		obj client.Object,
 		opts ...client.DeleteOption,
 	) error {
-		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && obj.GetUID() != "" {
-			var deleteOpts client.DeleteOptions
-			deleteOpts.ApplyOptions(opts)
-			uid := obj.GetUID()
-			want := &metav1.Preconditions{UID: &uid}
-			if diff := cmp.Diff(want, deleteOpts.Preconditions); diff != "" {
-				t.Errorf("unexpected ComputeDomain Delete() preconditions (-want,+got):\n%s", diff)
-			}
+		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok {
+			assertComputeDomainDeletePreconditions(t, obj, opts...)
 		}
 		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && tr.cdDeleteErr != nil {
 			return tr.cdDeleteErr

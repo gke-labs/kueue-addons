@@ -297,7 +297,7 @@ func (r *CleanupReconciler) clearTeardownStart(ctx context.Context, cd *nvv1beta
 	return true, nil
 }
 
-// deleteStaleComputeDomain deletes a stale ComputeDomain with a UID precondition.
+// deleteStaleComputeDomain deletes a stale ComputeDomain with the preconditions of deleteComputeDomain.
 // It records delete and orphan metrics, logs the deletion, and emits the deletion Event on wl
 // (or on cd for teardown timeout when wl is nil).
 func (r *CleanupReconciler) deleteStaleComputeDomain(

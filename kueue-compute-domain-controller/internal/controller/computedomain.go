@@ -125,18 +125,30 @@ func listComputeDomainsByWorkloadUIDLabel(
 	return cdList.Items, nil
 }
 
-// deleteComputeDomain deletes cd, with a UID precondition if cd.UID is not empty.
+// deleteComputeDomain deletes cd, with a UID precondition if cd.UID is not empty and a
+// ResourceVersion precondition if cd has no finalizers and cd.ResourceVersion is not empty.
 // It returns true if the delete request was accepted, and false and nil if cd does not exist.
-// It counts the result in computedomains_deleted_total, except NotFound and a failed UID precondition.
+// It counts the result in computedomains_deleted_total, except NotFound and precondition conflicts.
 func deleteComputeDomain(
 	ctx context.Context,
 	c client.Client,
 	cd *nvv1beta1.ComputeDomain,
 	tracker *roletracker.RoleTracker,
 ) (bool, error) {
-	var opts []client.DeleteOption
+	var preconditions client.Preconditions
 	if cd.UID != "" {
-		opts = append(opts, client.Preconditions{UID: &cd.UID})
+		preconditions.UID = &cd.UID
+	}
+	// Guard unfinalized deletes with ResourceVersion so the apiserver rejects the delete with 409
+	// Conflict instead of hard-deleting the object if the DRA driver added its finalizer concurrently
+	// (k8s#77988). Omit ResourceVersion once a finalizer is present so status updates do not cause
+	// permanent delete conflicts.
+	if len(cd.Finalizers) == 0 && cd.ResourceVersion != "" {
+		preconditions.ResourceVersion = &cd.ResourceVersion
+	}
+	var opts []client.DeleteOption
+	if preconditions.UID != nil || preconditions.ResourceVersion != nil {
+		opts = append(opts, preconditions)
 	}
 	if err := c.Delete(ctx, cd, opts...); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -170,7 +182,7 @@ func recordComputeDomainDeleted(recorder events.EventRecorder, wl *kueue.Workloa
 
 // recordComputeDomainDeleteFailed emits a Warning Event on wl for the failed deletion of cd.
 // If recorder or wl is nil, recordComputeDomainDeleteFailed does nothing.
-// If err is a conflict (a failed UID precondition), it also does nothing.
+// If err is a conflict (a failed UID or ResourceVersion precondition), it also does nothing.
 func recordComputeDomainDeleteFailed(
 	recorder events.EventRecorder,
 	wl *kueue.Workload,
