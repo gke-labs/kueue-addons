@@ -460,7 +460,8 @@ func TestCleanupReconciler(t *testing.T) {
 			objects: []client.Object{
 				baseCD.Clone().Finalizers("test/finalizer").DeletionTimestamp(now).Obj(),
 			},
-			timeout: teardownTimeout,
+			timeout:      teardownTimeout,
+			wantDeleting: true,
 		},
 		"non-stale ComputeDomain with active Workload and Ready check is kept": {
 			objects: []client.Object{
@@ -1025,8 +1026,8 @@ func TestCleanupReconciler(t *testing.T) {
 				if getErr != nil {
 					t.Fatalf("fakeClient.Get() unexpected error: %v", getErr)
 				}
-				if tc.wantDeleting && gotCD.DeletionTimestamp.IsZero() {
-					t.Errorf("expected ComputeDomain DeletionTimestamp to be set")
+				if gotDeleting := !gotCD.DeletionTimestamp.IsZero(); gotDeleting != tc.wantDeleting {
+					t.Errorf("ComputeDomain has DeletionTimestamp = %v, want %v", gotDeleting, tc.wantDeleting)
 				}
 				gotStartedAt := gotCD.Annotations[constants.TeardownStartedAtAnnotation]
 				if diff := cmp.Diff(tc.wantTeardownStartedAt, gotStartedAt); diff != "" {
@@ -1066,6 +1067,9 @@ func TestCleanupReconciler(t *testing.T) {
 	}
 }
 
+// assertComputeDomainDeletePreconditions checks that the Delete options for obj carry the preconditions
+// that deleteComputeDomain sets: the UID of obj, and its ResourceVersion only if obj has no finalizers.
+// If obj has no UID, assertComputeDomainDeletePreconditions checks nothing.
 func assertComputeDomainDeletePreconditions(t *testing.T, obj client.Object, opts ...client.DeleteOption) {
 	t.Helper()
 	if obj.GetUID() == "" {

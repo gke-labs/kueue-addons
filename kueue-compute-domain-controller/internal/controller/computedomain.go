@@ -139,10 +139,14 @@ func deleteComputeDomain(
 	if cd.UID != "" {
 		preconditions.UID = &cd.UID
 	}
-	// Guard unfinalized deletes with ResourceVersion so the apiserver rejects the delete with 409
-	// Conflict instead of hard-deleting the object if the DRA driver added its finalizer concurrently
-	// (k8s#77988). Omit ResourceVersion once a finalizer is present so status updates do not cause
-	// permanent delete conflicts.
+	// The apiserver removes a ComputeDomain without finalizers immediately, even if the DRA driver
+	// adds its finalizer while the delete request is in progress (kubernetes/kubernetes#77988).
+	// The driver then creates child objects for a ComputeDomain that no longer exists.
+	// With the ResourceVersion precondition, such a delete fails with a conflict. The next
+	// reconcile reads the finalizer, and its delete lets the driver remove the child objects first.
+	// A ComputeDomain that already has a finalizer does not need the precondition. Omitting it
+	// prevents delete conflicts caused by status updates from the driver. It also keeps these
+	// deletes clear of kubernetes/kubernetes#142670.
 	if len(cd.Finalizers) == 0 && cd.ResourceVersion != "" {
 		preconditions.ResourceVersion = &cd.ResourceVersion
 	}
