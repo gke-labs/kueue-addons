@@ -62,12 +62,12 @@ The label 'result' can have the following values:
 		}, []string{"result", replicaRoleLabel},
 	)
 
-	// ComputeDomainsDeletedTotal counts the attempts to delete a ComputeDomain.
+	// ComputeDomainsDeletedTotal counts the controller-initiated attempts to delete a ComputeDomain.
 	ComputeDomainsDeletedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: subsystem,
 			Name:      "computedomains_deleted_total",
-			Help: `The total number of attempts to delete a ComputeDomain.
+			Help: `The total number of controller-initiated attempts to delete a ComputeDomain (including orphan cleanups, excluding OwnerReference garbage collection cascades, NotFound, and failed preconditions).
 The label 'result' can have the following values:
 - 'success' means that the delete request was accepted.
 - 'error' means that the delete request failed.`,
@@ -93,7 +93,7 @@ Entries are only recorded for workloads that get a ComputeDomain.`,
 			Name:      "orphans_cleaned_total",
 			Help: `The total number of orphaned resources removed by the controller, per 'type'.
 The label 'type' can have the following values:
-- 'computedomain' means a managed ComputeDomain whose Workload no longer exists and that has no matching OwnerReference.`,
+- 'computedomain' means a managed ComputeDomain whose Workload no longer exists and that has no matching OwnerReference (a subset of computedomain_controller_computedomains_deleted_total with result='success').`,
 		}, []string{"type", replicaRoleLabel},
 	)
 )

@@ -81,6 +81,7 @@ type CleanupReconciler struct {
 	clock           clock.PassiveClock
 	recorder        events.EventRecorder
 	roleTracker     *roletracker.RoleTracker
+	conflicts       *conflictTracker
 }
 
 var _ reconcile.Reconciler = (*CleanupReconciler)(nil)
@@ -88,9 +89,10 @@ var _ reconcile.Reconciler = (*CleanupReconciler)(nil)
 // NewCleanupReconciler returns a new CleanupReconciler with the given options.
 func NewCleanupReconciler(c client.Client, recorder events.EventRecorder, opts ...CleanupOption) *CleanupReconciler {
 	r := &CleanupReconciler{
-		client:   c,
-		clock:    clock.RealClock{},
-		recorder: recorder,
+		client:    c,
+		clock:     clock.RealClock{},
+		recorder:  recorder,
+		conflicts: newConflictTracker(maxFastConflictRetries),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -102,6 +104,15 @@ func NewCleanupReconciler(c client.Client, recorder events.EventRecorder, opts .
 
 // Reconcile evaluates stale and teardown rules for a managed ComputeDomain.
 func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	before := r.conflicts.count(req.NamespacedName)
+	res, err := r.reconcile(ctx, req)
+	if r.conflicts.count(req.NamespacedName) == before {
+		r.conflicts.reset(req.NamespacedName)
+	}
+	return res, err
+}
+
+func (r *CleanupReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cd := &nvv1beta1.ComputeDomain{}
 	if err := r.client.Get(ctx, req.NamespacedName, cd); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -111,8 +122,9 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 
-	log := ctrl.LoggerFrom(ctx)
-	log.V(3).Info("Reconciling ComputeDomain", "workloadUID", workloadUID)
+	log := ctrl.LoggerFrom(ctx).WithValues("workloadUID", workloadUID)
+	ctx = ctrl.LoggerInto(ctx, log)
+	log.V(3).Info("Reconciling ComputeDomain")
 
 	wl, err := r.resolveOwnerWorkload(ctx, cd.Namespace, workloadUID)
 	if err != nil {
@@ -121,12 +133,14 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	var check *kueue.AdmissionCheckState
 	if wl != nil {
+		log = log.WithValues("workload", wl.Name)
+		ctx = ctrl.LoggerInto(ctx, log)
 		check, err = r.findManagedAdmissionCheck(ctx, wl, cd.Name)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 	} else {
-		log.V(3).Info("Owner Workload not found, treating ComputeDomain as stale", "workloadUID", workloadUID)
+		log.V(3).Info("Owner Workload not found, treating ComputeDomain as stale")
 	}
 
 	if !isComputeDomainStale(cd, wl, check) {
@@ -135,6 +149,9 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		cleared, err := r.clearTeardownStart(ctx, cd)
 		if err != nil {
+			if apierrors.IsConflict(err) {
+				return r.conflicts.handle(ctx, req.NamespacedName, err, "Conflict clearing teardown start annotation, requeuing")
+			}
 			return ctrl.Result{}, err
 		}
 		if cleared {
@@ -144,7 +161,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if r.teardownTimeout <= 0 {
-		return ctrl.Result{}, r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteNormal)
+		return r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteNormal)
 	}
 
 	var pods corev1.PodList
@@ -159,7 +176,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if len(pods.Items) == 0 {
-		return ctrl.Result{}, r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteNormal)
+		return r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteNormal)
 	}
 
 	now := r.clock.Now()
@@ -167,6 +184,9 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if !started {
 		recorded, err := r.recordTeardownStart(ctx, cd, now)
 		if err != nil {
+			if apierrors.IsConflict(err) {
+				return r.conflicts.handle(ctx, req.NamespacedName, err, "Conflict recording teardown start annotation, requeuing")
+			}
 			return ctrl.Result{}, err
 		}
 		if !recorded {
@@ -180,7 +200,7 @@ func (r *CleanupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: remaining}, nil
 	}
 
-	return ctrl.Result{}, r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteTeardownTimeout)
+	return r.deleteStaleComputeDomain(ctx, wl, cd, staleDeleteTeardownTimeout)
 }
 
 // SetupWithManager registers the CleanupReconciler with the Manager.
@@ -298,24 +318,38 @@ func (r *CleanupReconciler) clearTeardownStart(ctx context.Context, cd *nvv1beta
 }
 
 // deleteStaleComputeDomain deletes a stale ComputeDomain with a UID precondition.
-// It records delete and orphan metrics, logs the deletion, and emits the deletion Event on wl
-// (or on cd for teardown timeout when wl is nil).
+// On a UID precondition 409 Conflict, it requeues cleanly.
+// Otherwise it records delete and orphan metrics, logs the deletion, and emits the deletion
+// Event on wl (or on cd for teardown timeout when wl is nil).
 func (r *CleanupReconciler) deleteStaleComputeDomain(
 	ctx context.Context,
 	wl *kueue.Workload,
 	cd *nvv1beta1.ComputeDomain,
 	reason staleDeleteReason,
-) error {
+) (ctrl.Result, error) {
 	deleted, err := deleteComputeDomain(ctx, r.client, cd, r.roleTracker)
 	if err != nil {
+		if apierrors.IsConflict(err) {
+			return r.conflicts.handle(
+				ctx,
+				client.ObjectKeyFromObject(cd),
+				fmt.Errorf("deleting stale ComputeDomain: %w", err),
+				"Conflict deleting stale ComputeDomain, requeuing",
+			)
+		}
 		recordComputeDomainDeleteFailed(r.recorder, wl, cd, err)
-		return fmt.Errorf("deleting stale ComputeDomain: %w", err)
+		return ctrl.Result{}, fmt.Errorf("deleting stale ComputeDomain: %w", err)
 	}
 	if !deleted {
-		return nil
+		return ctrl.Result{}, nil
 	}
-	ctrl.LoggerFrom(ctx).V(3).Info("Deleted stale ComputeDomain")
-	if wl == nil && !hasWorkloadOwnerReference(cd) {
+	orphan := wl == nil && !hasWorkloadOwnerReference(cd)
+	ctrl.LoggerFrom(ctx).V(3).Info(
+		"Deleted stale ComputeDomain",
+		"orphan", orphan,
+		"teardownTimedOut", reason == staleDeleteTeardownTimeout,
+	)
+	if orphan {
 		metrics.ReportOrphanCleaned(metrics.OrphanTypeComputeDomain, r.roleTracker)
 	}
 	if reason == staleDeleteTeardownTimeout {
@@ -335,10 +369,10 @@ func (r *CleanupReconciler) deleteStaleComputeDomain(
 				r.teardownTimeout,
 			)
 		}
-		return nil
+		return ctrl.Result{}, nil
 	}
 	recordComputeDomainDeleted(r.recorder, wl, cd)
-	return nil
+	return ctrl.Result{}, nil
 }
 
 // hasWorkloadOwnerReference reports whether cd has an OwnerReference matching its Workload UID label.
