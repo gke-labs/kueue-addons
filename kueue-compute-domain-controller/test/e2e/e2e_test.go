@@ -1317,27 +1317,7 @@ var _ = Describe("Manager", Ordered, func() {
 					k8sClient.Delete(ctx, js, client.PropagationPolicy(metav1.DeletePropagationBackground)),
 				)).To(Succeed())
 				utils.ExpectObjectToBeDeleted(ctx, k8sClient, js, false)
-				Eventually(func(g Gomega) {
-					err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), &nvv1beta1.ComputeDomain{})
-					g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected ComputeDomain deletion, got: %v", err)
-
-					err = k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), &resourcev1.ResourceClaimTemplate{})
-					g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected ResourceClaimTemplate deletion, got: %v", err)
-
-					dsList := &appsv1.DaemonSetList{}
-					g.Expect(k8sClient.List(
-						ctx, dsList,
-						client.InNamespace(draDriverNamespace),
-						client.MatchingLabels{constants.DriverComputeDomainLabel: string(createdCD.UID)},
-					)).To(Succeed())
-					g.Expect(dsList.Items).To(BeEmpty())
-
-					for _, nodeName := range scheduledNodes {
-						node := &corev1.Node{}
-						g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: nodeName}, node)).To(Succeed())
-						g.Expect(node.Labels).NotTo(HaveKey(constants.DriverComputeDomainLabel))
-					}
-				}).Should(Succeed())
+				expectComputeDomainTornDown(ctx, &createdCD, scheduledNodes...)
 			})
 
 		It("should recover from an orphan ComputeDomain and dangling node labels", func(ctx SpecContext) {
@@ -1465,25 +1445,7 @@ var _ = Describe("Manager", Ordered, func() {
 			}).Should(Succeed())
 
 			By("verifying CleanupReconciler and the DRA driver remove the orphan CR, RCT, DaemonSet, and node label")
-			Eventually(func(g Gomega) {
-				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(orphanCD), &nvv1beta1.ComputeDomain{})
-				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected orphan ComputeDomain deletion, got: %v", err)
-
-				err = k8sClient.Get(ctx, client.ObjectKeyFromObject(orphanCD), &resourcev1.ResourceClaimTemplate{})
-				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected orphan RCT deletion, got: %v", err)
-
-				dsList := &appsv1.DaemonSetList{}
-				g.Expect(k8sClient.List(
-					ctx, dsList,
-					client.InNamespace(draDriverNamespace),
-					client.MatchingLabels{constants.DriverComputeDomainLabel: orphanUID},
-				)).To(Succeed())
-				g.Expect(dsList.Items).To(BeEmpty())
-
-				node := &corev1.Node{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: targetNodeName}, node)).To(Succeed())
-				g.Expect(node.Labels).NotTo(HaveKey(constants.DriverComputeDomainLabel))
-			}).Should(Succeed())
+			expectComputeDomainTornDown(ctx, orphanCD, targetNodeName)
 
 			By("injecting a standalone dangling ComputeDomain node label with no ComputeDomain CR")
 			Eventually(func(g Gomega) {
@@ -1578,28 +1540,49 @@ var _ = Describe("Manager", Ordered, func() {
 				k8sClient.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)),
 			)).To(Succeed())
 			utils.ExpectObjectToBeDeleted(ctx, k8sClient, job, false)
-			Eventually(func(g Gomega) {
-				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&recoveredCD), &nvv1beta1.ComputeDomain{})
-				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected recovery ComputeDomain deletion, got: %v", err)
-
-				err = k8sClient.Get(ctx, client.ObjectKeyFromObject(&recoveredCD), &resourcev1.ResourceClaimTemplate{})
-				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected recovery RCT deletion, got: %v", err)
-
-				dsList := &appsv1.DaemonSetList{}
-				g.Expect(k8sClient.List(
-					ctx, dsList,
-					client.InNamespace(draDriverNamespace),
-					client.MatchingLabels{constants.DriverComputeDomainLabel: string(recoveredCD.UID)},
-				)).To(Succeed())
-				g.Expect(dsList.Items).To(BeEmpty())
-
-				node := &corev1.Node{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: targetNodeName}, node)).To(Succeed())
-				g.Expect(node.Labels).NotTo(HaveKey(constants.DriverComputeDomainLabel))
-			}).Should(Succeed())
+			expectComputeDomainTornDown(ctx, &recoveredCD, targetNodeName)
 		})
 	})
 })
+
+// expectComputeDomainTornDown waits until the ComputeDomain, its driver-managed ResourceClaimTemplate,
+// its IMEX DaemonSet, and the ComputeDomain label on every node in nodeNames are removed.
+func expectComputeDomainTornDown(ctx context.Context, cd *nvv1beta1.ComputeDomain, nodeNames ...string) {
+	GinkgoHelper()
+	Expect(cd).NotTo(BeNil())
+	Expect(cd.UID).NotTo(BeEmpty())
+
+	cdKey := client.ObjectKeyFromObject(cd)
+	rctKey := cdKey
+	if cd.Spec.Channel != nil && cd.Spec.Channel.ResourceClaimTemplate.Name != "" {
+		rctKey.Name = cd.Spec.Channel.ResourceClaimTemplate.Name
+	}
+	cdUID := string(cd.UID)
+
+	Eventually(func(g Gomega) {
+		err := k8sClient.Get(ctx, cdKey, &nvv1beta1.ComputeDomain{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+			"expected ComputeDomain %s deletion, got: %v", cdKey, err)
+
+		err = k8sClient.Get(ctx, rctKey, &resourcev1.ResourceClaimTemplate{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+			"expected ResourceClaimTemplate %s deletion, got: %v", rctKey, err)
+
+		dsList := &appsv1.DaemonSetList{}
+		g.Expect(k8sClient.List(
+			ctx, dsList,
+			client.InNamespace(draDriverNamespace),
+			client.MatchingLabels{constants.DriverComputeDomainLabel: cdUID},
+		)).To(Succeed())
+		g.Expect(dsList.Items).To(BeEmpty())
+
+		for _, nodeName := range nodeNames {
+			node := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: nodeName}, node)).To(Succeed())
+			g.Expect(node.Labels).NotTo(HaveKey(constants.DriverComputeDomainLabel))
+		}
+	}).WithContext(ctx).Should(Succeed())
+}
 
 func getControllerPod(ctx context.Context) (*corev1.Pod, error) {
 	pods := &corev1.PodList{}
