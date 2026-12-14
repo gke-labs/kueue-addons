@@ -133,100 +133,65 @@ func TestBuildCertRotatorConfig(t *testing.T) {
 
 func TestWaitForCerts(t *testing.T) {
 	const (
-		pollInterval     = 5 * time.Millisecond
-		postReadyTimeout = 50 * time.Millisecond
+		pollInterval            = 5 * time.Millisecond
+		defaultPostReadyTimeout = 5 * time.Second
+		shortPostReadyTimeout   = 20 * time.Millisecond
 	)
 
+	errPollFailed := errors.New("poll failed")
+
 	testCases := map[string]struct {
-		cancelCtx         bool
-		closeManager      bool
-		closeCertsReady   bool
-		checkPoll         func(attempt int32) error
-		checkRotatorReady func() error
-		wantErr           error
+		cancelCtx            bool
+		closeManager         bool
+		closeCertsReady      bool
+		postReadyTimeout     time.Duration
+		pollSucceedAtAttempt int32
+		pollErr              error
+		rotatorReadyErr      error
+		forbidRotatorReady   bool
+		wantErr              error
 	}{
 		"certificates ready via rotator": {
 			closeCertsReady: true,
-			checkPoll: func(int32) error {
-				return errMountedCertNotReady
-			},
-			checkRotatorReady: func() error {
-				return nil
-			},
 		},
 		"certificates ready via fixed-interval poll while rotator remains blocked": {
-			checkPoll: func(attempt int32) error {
-				if attempt < 3 {
-					return errMountedCertNotReady
-				}
-				return nil
-			},
-			checkRotatorReady: func() error {
-				return errors.New("unexpected rotator ready call")
-			},
+			pollSucceedAtAttempt: 3,
+			forbidRotatorReady:   true,
+		},
+		"poll propagates unexpected error": {
+			pollErr:            errPollFailed,
+			forbidRotatorReady: true,
+			wantErr:            errPollFailed,
 		},
 		"missing MutatingWebhookConfiguration fails fast after rotator ready": {
 			closeCertsReady: true,
-			checkPoll: func(int32) error {
-				return errMountedCertNotReady
-			},
-			checkRotatorReady: func() error {
-				return errWebhookConfigurationNotFound
-			},
-			wantErr: errWebhookConfigurationNotFound,
+			rotatorReadyErr: errWebhookConfigurationNotFound,
+			wantErr:         errWebhookConfigurationNotFound,
 		},
 		"empty CA bundle fails fast after rotator ready": {
 			closeCertsReady: true,
-			checkPoll: func(int32) error {
-				return errMountedCertNotReady
-			},
-			checkRotatorReady: func() error {
-				return errCABundleNotInjected
-			},
-			wantErr: errCABundleNotInjected,
+			rotatorReadyErr: errCABundleNotInjected,
+			wantErr:         errCABundleNotInjected,
 		},
 		"mounted cert lags rotator ready then recovers on poll": {
-			closeCertsReady: true,
-			checkPoll: func(attempt int32) error {
-				if attempt < 2 {
-					return errMountedCertNotReady
-				}
-				return nil
-			},
-			checkRotatorReady: func() error {
-				return errMountedCertNotReady
-			},
+			closeCertsReady:      true,
+			pollSucceedAtAttempt: 2,
+			rotatorReadyErr:      errMountedCertNotReady,
 		},
 		"mounted cert stays invalid past post-ready timeout": {
-			closeCertsReady: true,
-			checkPoll: func(int32) error {
-				return errMountedCertNotReady
-			},
-			checkRotatorReady: func() error {
-				return errMountedCertNotReady
-			},
-			wantErr: errMountedCertNotReady,
+			closeCertsReady:  true,
+			postReadyTimeout: shortPostReadyTimeout,
+			rotatorReadyErr:  errMountedCertNotReady,
+			wantErr:          errMountedCertNotReady,
 		},
 		"manager stopped before certificates ready": {
 			closeManager: true,
-			checkPoll: func(int32) error {
-				return errMountedCertNotReady
-			},
-			checkRotatorReady: func() error {
-				return nil
-			},
-			wantErr: errBootstrapManagerStopped,
+			wantErr:      errBootstrapManagerStopped,
 		},
 		"context canceled before certificates ready": {
 			cancelCtx:    true,
 			closeManager: true,
-			checkPoll: func(int32) error {
-				return errMountedCertNotReady
-			},
-			checkRotatorReady: func() error {
-				return nil
-			},
-			wantErr: context.Canceled,
+			wantErr:      context.Canceled,
 		},
 	}
 
@@ -247,15 +212,30 @@ func TestWaitForCerts(t *testing.T) {
 				close(certsReady)
 			}
 
+			postReadyTimeout := tc.postReadyTimeout
+			if postReadyTimeout == 0 {
+				postReadyTimeout = defaultPostReadyTimeout
+			}
+
 			var attempts atomic.Int32
 			err := waitForCerts(ctx, managerStopped, certsReady, certWaitConfig{
 				pollInterval:     pollInterval,
 				postReadyTimeout: postReadyTimeout,
-				checkPoll: func(context.Context) error {
-					return tc.checkPoll(attempts.Add(1))
+				checkPoll: func(context.Context) (bool, error) {
+					attempt := attempts.Add(1)
+					if tc.pollErr != nil {
+						return false, tc.pollErr
+					}
+					if tc.pollSucceedAtAttempt > 0 && attempt >= tc.pollSucceedAtAttempt {
+						return true, nil
+					}
+					return false, nil
 				},
 				checkRotatorReady: func(context.Context) error {
-					return tc.checkRotatorReady()
+					if tc.forbidRotatorReady {
+						return errors.New("unexpected rotator ready call")
+					}
+					return tc.rotatorReadyErr
 				},
 			})
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
@@ -390,14 +370,20 @@ func TestVerifyBootstrapReady(t *testing.T) {
 		serviceName       = "kueue-compute-domain-webhook-service"
 		configurationName = "kueue-compute-domain-mutating-webhook-configuration"
 		webhookName       = "mpod.compute-domain.kueue-addons.gke.io"
+		customCertName    = "custom.crt"
+		customKeyName     = "custom.key"
 	)
+
+	errGetFailed := errors.New("get failed")
 
 	now := time.Now()
 	caBegin := now.Add(-time.Hour)
 	caEnd := now.Add(24 * time.Hour)
 
-	primaryCA, primaryCertPEM, primaryKeyPEM := mustCreateSignedPair(t, namespace, serviceName, caBegin, caEnd, caBegin, caEnd)
-	otherCA, otherCertPEM, otherKeyPEM := mustCreateSignedPair(t, namespace, serviceName, caBegin, caEnd, caBegin, caEnd)
+	primaryCA := mustCreateCA(t, caBegin, caEnd)
+	primaryCertPEM, primaryKeyPEM := mustCreateSignedPairWithCA(t, primaryCA, namespace, serviceName, caBegin, caEnd)
+	otherCA := mustCreateCA(t, caBegin, caEnd)
+	otherCertPEM, otherKeyPEM := mustCreateSignedPairWithCA(t, otherCA, namespace, serviceName, caBegin, caEnd)
 	wrongDNSCertPEM, wrongDNSKeyPEM := mustCreateSignedPairWithCA(
 		t,
 		primaryCA,
@@ -419,171 +405,207 @@ func TestVerifyBootstrapReady(t *testing.T) {
 
 	testCases := map[string]struct {
 		cancelCtx   bool
-		setupFiles  func(t *testing.T, dir string) (certName, keyName string)
+		files       map[string][]byte
+		certName    string
+		keyName     string
 		objs        []client.Object
+		getErr      error
 		checkTime   time.Time
+		wantReady   bool
 		wantErr     error
 		wantGetZero bool
 	}{
 		"valid mounted cert and key match single CA bundle": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime: now,
+			wantReady: true,
 		},
 		"valid mounted cert and key match multi-CA bundle": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, multiCABundle),
 			},
 			checkTime: now,
+			wantReady: true,
 		},
 		"empty CertName and KeyName fall back to defaults": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return "", ""
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime: now,
+			wantReady: true,
 		},
 		"custom CertName and KeyName": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				const (
-					customCertName = "custom.crt"
-					customKeyName  = "custom.key"
-				)
-				writeCertPair(t, dir, customCertName, customKeyName, primaryCertPEM, primaryKeyPEM)
-				return customCertName, customKeyName
+			files: map[string][]byte{
+				customCertName: primaryCertPEM,
+				customKeyName:  primaryKeyPEM,
 			},
+			certName: customCertName,
+			keyName:  customKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime: now,
+			wantReady: true,
 		},
 		"configuration without webhooks passes for valid cert": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				&admissionregistrationv1.MutatingWebhookConfiguration{Name: configurationName},
 			},
 			checkTime: now,
+			wantReady: true,
 		},
 		"missing cert file skips API lookup and returns not ready": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertFile(t, dir, defaultKeyName, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultKeyName: primaryKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime:   now,
-			wantErr:     errMountedCertNotReady,
 			wantGetZero: true,
 		},
 		"missing key file skips API lookup and returns not ready": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertFile(t, dir, defaultCertName, primaryCertPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime:   now,
-			wantErr:     errMountedCertNotReady,
 			wantGetZero: true,
 		},
 		"mismatched cert and key pair": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, otherKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  otherKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime:   now,
-			wantErr:     errMountedCertNotReady,
 			wantGetZero: true,
 		},
 		"expired mounted certificate": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, expiredCertPEM, expiredKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: expiredCertPEM,
+				defaultKeyName:  expiredKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime: now,
-			wantErr:   errMountedCertNotReady,
 		},
 		"wrong DNS name on mounted certificate": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, wrongDNSCertPEM, wrongDNSKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: wrongDNSCertPEM,
+				defaultKeyName:  wrongDNSKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime: now,
-			wantErr:   errMountedCertNotReady,
 		},
 		"mounted certificate signed by untrusted CA": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, otherCertPEM, otherKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: otherCertPEM,
+				defaultKeyName:  otherKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			checkTime: now,
-			wantErr:   errMountedCertNotReady,
 		},
 		"invalid PEM in webhook CA bundle": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, []byte("not-pem")),
 			},
 			checkTime: now,
-			wantErr:   errCABundleNotInjected,
 		},
-		"missing MutatingWebhookConfiguration": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+		"missing MutatingWebhookConfiguration returns not ready": {
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
+			certName:  defaultCertName,
+			keyName:   defaultKeyName,
 			checkTime: now,
-			wantErr:   errWebhookConfigurationNotFound,
 		},
-		"empty CA bundle in MutatingWebhookConfiguration": {
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+		"empty CA bundle in MutatingWebhookConfiguration returns not ready": {
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, nil),
 			},
 			checkTime: now,
-			wantErr:   errCABundleNotInjected,
+		},
+		"wraps API get error": {
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
+			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
+			objs: []client.Object{
+				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
+			},
+			getErr:    errGetFailed,
+			checkTime: now,
+			wantErr:   errGetFailed,
 		},
 		"context canceled": {
 			cancelCtx: true,
-			setupFiles: func(t *testing.T, dir string) (string, string) {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
-				return defaultCertName, defaultKeyName
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
 			},
+			certName: defaultCertName,
+			keyName:  defaultKeyName,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
@@ -602,7 +624,11 @@ func TestVerifyBootstrapReady(t *testing.T) {
 			}
 
 			dir := t.TempDir()
-			certName, keyName := tc.setupFiles(t, dir)
+			for fileName, data := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, fileName), data, 0o600); err != nil {
+					t.Fatalf("os.WriteFile(%q) failed: %v", fileName, err)
+				}
+			}
 
 			var getCalls atomic.Int32
 			fakeClient := fake.NewClientBuilder().
@@ -616,6 +642,9 @@ func TestVerifyBootstrapReady(t *testing.T) {
 						opts ...client.GetOption,
 					) error {
 						getCalls.Add(1)
+						if tc.getErr != nil {
+							return tc.getErr
+						}
 						return c.Get(getCtx, key, obj, opts...)
 					},
 				}).
@@ -626,13 +655,16 @@ func TestVerifyBootstrapReady(t *testing.T) {
 				WebhookServiceName:               serviceName,
 				MutatingWebhookConfigurationName: configurationName,
 				CertDir:                          dir,
-				CertName:                         certName,
-				KeyName:                          keyName,
+				CertName:                         tc.certName,
+				KeyName:                          tc.keyName,
 			}
 
-			err := verifyBootstrapReady(ctx, fakeClient, opts, tc.checkTime)
+			gotReady, err := verifyBootstrapReady(ctx, fakeClient, opts, tc.checkTime)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("unexpected verifyBootstrapReady() error (-want,+got):\n%s", diff)
+			}
+			if gotReady != tc.wantReady {
+				t.Errorf("unexpected verifyBootstrapReady() ready = %v, want %v", gotReady, tc.wantReady)
 			}
 			if tc.wantGetZero && getCalls.Load() != 0 {
 				t.Errorf("expected zero API Get calls, got %d", getCalls.Load())
@@ -649,36 +681,105 @@ func TestVerifyAfterRotatorReady(t *testing.T) {
 		webhookName       = "mpod.compute-domain.kueue-addons.gke.io"
 	)
 
+	errGetFailed := errors.New("get failed")
+
 	now := time.Now()
 	caBegin := now.Add(-time.Hour)
 	caEnd := now.Add(24 * time.Hour)
-	primaryCA, primaryCertPEM, primaryKeyPEM := mustCreateSignedPair(t, namespace, serviceName, caBegin, caEnd, caBegin, caEnd)
+	primaryCA := mustCreateCA(t, caBegin, caEnd)
+	primaryCertPEM, primaryKeyPEM := mustCreateSignedPairWithCA(t, primaryCA, namespace, serviceName, caBegin, caEnd)
+	otherCA := mustCreateCA(t, caBegin, caEnd)
+	otherCertPEM, otherKeyPEM := mustCreateSignedPairWithCA(t, otherCA, namespace, serviceName, caBegin, caEnd)
+	wrongDNSCertPEM, wrongDNSKeyPEM := mustCreateSignedPairWithCA(
+		t,
+		primaryCA,
+		"other-ns",
+		"other-svc",
+		caBegin,
+		caEnd,
+	)
+	expiredCertPEM, expiredKeyPEM := mustCreateSignedPairWithCA(
+		t,
+		primaryCA,
+		namespace,
+		serviceName,
+		now.Add(-2*time.Hour),
+		now.Add(-time.Minute),
+	)
 
 	testCases := map[string]struct {
-		mountPair bool
-		objs      []client.Object
-		wantErr   error
+		files   map[string][]byte
+		objs    []client.Object
+		getErr  error
+		wantErr error
 	}{
 		"missing MutatingWebhookConfiguration fails even when key file is absent": {
-			mountPair: false,
-			wantErr:   errWebhookConfigurationNotFound,
+			wantErr: errWebhookConfigurationNotFound,
 		},
 		"empty CA bundle fails even when cert files are absent": {
-			mountPair: false,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, nil),
 			},
 			wantErr: errCABundleNotInjected,
 		},
+		"wraps API get error": {
+			objs: []client.Object{
+				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
+			},
+			getErr:  errGetFailed,
+			wantErr: errGetFailed,
+		},
 		"injected CA bundle without mounted cert files returns mounted cert not ready": {
-			mountPair: false,
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
 			wantErr: errMountedCertNotReady,
 		},
+		"expired mounted certificate returns mounted cert not ready": {
+			files: map[string][]byte{
+				defaultCertName: expiredCertPEM,
+				defaultKeyName:  expiredKeyPEM,
+			},
+			objs: []client.Object{
+				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
+			},
+			wantErr: errMountedCertNotReady,
+		},
+		"wrong DNS name returns mounted cert not ready": {
+			files: map[string][]byte{
+				defaultCertName: wrongDNSCertPEM,
+				defaultKeyName:  wrongDNSKeyPEM,
+			},
+			objs: []client.Object{
+				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
+			},
+			wantErr: errMountedCertNotReady,
+		},
+		"untrusted CA returns mounted cert not ready": {
+			files: map[string][]byte{
+				defaultCertName: otherCertPEM,
+				defaultKeyName:  otherKeyPEM,
+			},
+			objs: []client.Object{
+				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
+			},
+			wantErr: errMountedCertNotReady,
+		},
+		"invalid PEM CA bundle returns CA bundle not injected": {
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
+			},
+			objs: []client.Object{
+				webhookConfigWithBundle(configurationName, webhookName, []byte("not-pem")),
+			},
+			wantErr: errCABundleNotInjected,
+		},
 		"injected CA bundle and matching mounted cert passes": {
-			mountPair: true,
+			files: map[string][]byte{
+				defaultCertName: primaryCertPEM,
+				defaultKeyName:  primaryKeyPEM,
+			},
 			objs: []client.Object{
 				webhookConfigWithBundle(configurationName, webhookName, primaryCA.CertPEM),
 			},
@@ -688,11 +789,29 @@ func TestVerifyAfterRotatorReady(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			if tc.mountPair {
-				writeCertPair(t, dir, defaultCertName, defaultKeyName, primaryCertPEM, primaryKeyPEM)
+			for fileName, data := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, fileName), data, 0o600); err != nil {
+					t.Fatalf("os.WriteFile(%q) failed: %v", fileName, err)
+				}
 			}
 
-			fakeClient := fake.NewClientBuilder().WithObjects(tc.objs...).Build()
+			fakeClient := fake.NewClientBuilder().
+				WithObjects(tc.objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(
+						getCtx context.Context,
+						c client.WithWatch,
+						key client.ObjectKey,
+						obj client.Object,
+						opts ...client.GetOption,
+					) error {
+						if tc.getErr != nil {
+							return tc.getErr
+						}
+						return c.Get(getCtx, key, obj, opts...)
+					},
+				}).
+				Build()
 			opts := Options{
 				Namespace:                        namespace,
 				WebhookServiceName:               serviceName,
@@ -710,23 +829,18 @@ func TestVerifyAfterRotatorReady(t *testing.T) {
 	}
 }
 
-func mustCreateSignedPair(
-	t *testing.T,
-	namespace, serviceName string,
-	caBegin, caEnd, certBegin, certEnd time.Time,
-) (*rotator.KeyPairArtifacts, []byte, []byte) {
+func mustCreateCA(t *testing.T, begin, end time.Time) *rotator.KeyPairArtifacts {
 	t.Helper()
 
 	cr := &rotator.CertRotator{
 		CAName:         caName,
 		CAOrganization: caOrganization,
 	}
-	ca, err := cr.CreateCACert(caBegin, caEnd)
+	ca, err := cr.CreateCACert(begin, end)
 	if err != nil {
 		t.Fatalf("CreateCACert() failed: %v", err)
 	}
-	certPEM, keyPEM := mustCreateSignedPairWithCA(t, ca, namespace, serviceName, certBegin, certEnd)
-	return ca, certPEM, keyPEM
+	return ca
 }
 
 func mustCreateSignedPairWithCA(
@@ -756,19 +870,6 @@ func mustCreateSignedPairWithCA(
 		t.Fatalf("CreateCertPEM() failed: %v", err)
 	}
 	return certPEM, keyPEM
-}
-
-func writeCertPair(t *testing.T, dir, certName, keyName string, certPEM, keyPEM []byte) {
-	t.Helper()
-	writeCertFile(t, dir, certName, certPEM)
-	writeCertFile(t, dir, keyName, keyPEM)
-}
-
-func writeCertFile(t *testing.T, dir, fileName string, data []byte) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, fileName), data, 0o600); err != nil {
-		t.Fatalf("os.WriteFile(%q) failed: %v", fileName, err)
-	}
 }
 
 func webhookConfigWithBundle(name, webhookName string, caBundle []byte) *admissionregistrationv1.MutatingWebhookConfiguration {

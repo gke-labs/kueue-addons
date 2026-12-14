@@ -102,6 +102,7 @@ func BootstrapCerts(ctx context.Context, kubeConfig *rest.Config, opts Options) 
 	}
 
 	log := ctrl.LoggerFrom(ctx).WithName("cert-bootstrap")
+	ctx = ctrl.LoggerInto(ctx, log)
 
 	// The rotator reports ready even when the MutatingWebhookConfiguration does not exist, so
 	// BootstrapCerts reads the object back through this uncached client before it succeeds.
@@ -110,7 +111,11 @@ func BootstrapCerts(ctx context.Context, kubeConfig *rest.Config, opts Options) 
 		return fmt.Errorf("unable to create client for CA bundle verification: %w", err)
 	}
 
-	if err := verifyBootstrapReady(ctx, apiReader, opts, time.Now()); err == nil {
+	ready, err := verifyBootstrapReady(ctx, apiReader, opts, time.Now())
+	if err != nil {
+		return err
+	}
+	if ready {
 		log.V(1).Info("Webhook certificates are already mounted and CA bundle is injected")
 		return nil
 	}
@@ -154,7 +159,7 @@ func BootstrapCerts(ctx context.Context, kubeConfig *rest.Config, opts Options) 
 	waitCfg := certWaitConfig{
 		pollInterval:     certPollInterval,
 		postReadyTimeout: postReadyMountWindow,
-		checkPoll: func(checkCtx context.Context) error {
+		checkPoll: func(checkCtx context.Context) (bool, error) {
 			return verifyBootstrapReady(checkCtx, apiReader, opts, time.Now())
 		},
 		checkRotatorReady: func(checkCtx context.Context) error {
@@ -185,7 +190,7 @@ func BootstrapCerts(ctx context.Context, kubeConfig *rest.Config, opts Options) 
 type certWaitConfig struct {
 	pollInterval      time.Duration
 	postReadyTimeout  time.Duration
-	checkPoll         func(context.Context) error
+	checkPoll         func(context.Context) (bool, error)
 	checkRotatorReady func(context.Context) error
 }
 
@@ -205,7 +210,6 @@ func waitForCerts(
 	var (
 		postReadyTimer *time.Timer
 		postReadyCh    <-chan time.Time
-		lastErr        error
 	)
 	defer func() {
 		if postReadyTimer != nil {
@@ -223,7 +227,6 @@ func waitForCerts(
 			if !errors.Is(err, errMountedCertNotReady) {
 				return err
 			}
-			lastErr = err
 			certsReady = nil
 			postReadyTimer = time.NewTimer(cfg.postReadyTimeout)
 			postReadyCh = postReadyTimer.C
@@ -233,16 +236,15 @@ func waitForCerts(
 			}
 			return errBootstrapManagerStopped
 		case <-ticker.C:
-			err := cfg.checkPoll(ctx)
-			if err == nil {
+			ready, err := cfg.checkPoll(ctx)
+			if err != nil {
+				return err
+			}
+			if ready {
 				return nil
 			}
-			lastErr = err
 		case <-postReadyCh:
-			if lastErr != nil {
-				return lastErr
-			}
-			return errMountedCertNotReady
+			return cfg.checkRotatorReady(ctx)
 		}
 	}
 }
@@ -347,21 +349,43 @@ func verifyCertAgainstCABundles(leaf *x509.Certificate, dnsName string, caBundle
 	return nil
 }
 
-func verifyBootstrapReady(ctx context.Context, reader client.Reader, opts Options, now time.Time) error {
+// verifyBootstrapReady returns whether the mounted webhook certificate pair and injected
+// CA bundle are ready. It intentionally checks local cert files before querying the API
+// server so periodic polling makes zero API calls while files are missing. Expected
+// not-ready states return (false, nil); unexpected errors such as context cancellation
+// or API/RBAC failures are returned.
+func verifyBootstrapReady(ctx context.Context, reader client.Reader, opts Options, now time.Time) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
+	log := ctrl.LoggerFrom(ctx)
 	leaf, err := loadMountedCert(opts)
 	if err != nil {
-		return err
+		log.V(2).Info("Mounted webhook certificates are not ready yet", "reason", err.Error())
+		return false, nil
 	}
 	caBundles, err := getInjectedCABundles(ctx, reader, opts.MutatingWebhookConfigurationName)
 	if err != nil {
-		return err
+		if errors.Is(err, errWebhookConfigurationNotFound) || errors.Is(err, errCABundleNotInjected) {
+			log.V(2).Info("Webhook CA bundle is not ready yet", "reason", err.Error())
+			return false, nil
+		}
+		return false, err
 	}
-	return verifyCertAgainstCABundles(leaf, webhookDNSName(opts), caBundles, now)
+	if err := verifyCertAgainstCABundles(leaf, webhookDNSName(opts), caBundles, now); err != nil {
+		if errors.Is(err, errMountedCertNotReady) || errors.Is(err, errCABundleNotInjected) {
+			log.V(2).Info("Mounted webhook certificate does not match injected CA bundle yet", "reason", err.Error())
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
+// verifyAfterRotatorReady verifies readiness after cert-controller closes IsReady. Unlike
+// verifyBootstrapReady, it intentionally queries MutatingWebhookConfiguration before reading
+// local cert files so a missing configuration or empty CA bundle fails fast instead of being
+// masked by mount lag; do not merge the two helpers.
 func verifyAfterRotatorReady(ctx context.Context, reader client.Reader, opts Options, now time.Time) error {
 	caBundles, err := getInjectedCABundles(ctx, reader, opts.MutatingWebhookConfigurationName)
 	if err != nil {
