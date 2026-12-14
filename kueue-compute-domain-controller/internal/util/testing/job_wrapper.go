@@ -145,3 +145,9 @@ func (w *JobWrapper) Command(command ...string) *JobWrapper {
 	}
 	return w
 }
+
+// PriorityClass sets spec.template.spec.priorityClassName.
+func (w *JobWrapper) PriorityClass(name string) *JobWrapper {
+	w.Spec.Template.Spec.PriorityClassName = name
+	return w
+}

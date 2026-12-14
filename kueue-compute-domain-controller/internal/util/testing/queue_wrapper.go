@@ -182,6 +182,12 @@ func (w *ClusterQueueWrapper) AdmissionCheckStrategy(
 	return w
 }
 
+// Preemption sets spec.preemption on the ClusterQueue.
+func (w *ClusterQueueWrapper) Preemption(p kueue.ClusterQueuePreemption) *ClusterQueueWrapper {
+	w.Spec.Preemption = p.DeepCopy()
+	return w
+}
+
 // LocalQueueWrapper wraps a kueue.LocalQueue for constructing test fixtures.
 type LocalQueueWrapper struct {
 	kueue.LocalQueue

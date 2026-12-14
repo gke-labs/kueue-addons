@@ -35,6 +35,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -62,6 +63,7 @@ const (
 
 	gpuResource        = corev1.ResourceName("nvidia.com/gpu")
 	jobUIDLabel        = "kueue.x-k8s.io/job-uid"
+	jobNameLabel       = "job-name"
 	defaultQuotaAmount = "8"
 	defaultMemoryQuota = "8Gi"
 
@@ -73,6 +75,11 @@ const (
 	webhookTestImage = "registry.k8s.io/pause:3.10"
 	// workloadTestImage is a lightweight shell-capable image used for live IMEX channel verification.
 	workloadTestImage = "registry.k8s.io/e2e-test-images/busybox:1.36.1-1"
+	// sleepUntilTermScript keeps a test container running until SIGTERM and exits 0 (normal completion).
+	sleepUntilTermScript = "trap 'exit 0' TERM; sleep 3600 & wait"
+	// sleepUntilPreemptScript keeps a test container running until SIGTERM and exits non-zero
+	// so Kubernetes does not count an evicted Pod as Succeeded during Job suspension.
+	sleepUntilPreemptScript = "trap 'exit 143' TERM; sleep 3600 & wait"
 	// imexChannelDir is the CDI-injected directory containing IMEX channel devices inside workload containers.
 	imexChannelDir = "/dev/nvidia-caps-imex-channels"
 	// imexChannelZero is the single IMEX channel device name exposed in Single allocation mode.
@@ -659,7 +666,7 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(k8sClient.List(
 					ctx, podList,
 					client.InNamespace(ns.Name),
-					client.MatchingLabels{"job-name": jobName},
+					client.MatchingLabels{jobNameLabel: jobName},
 				)).To(Succeed())
 				g.Expect(podList.Items).To(HaveLen(2))
 				for i := range podList.Items {
@@ -1170,15 +1177,7 @@ var _ = Describe("Manager", Ordered, func() {
 				Expect(k8sClient.Create(ctx, lq)).To(Succeed())
 
 				By("waiting for AdmissionCheck and ClusterQueue to become Active")
-				Eventually(func(g Gomega) {
-					gotAC := &kueue.AdmissionCheck{}
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), gotAC)).To(Succeed())
-					g.Expect(apimeta.IsStatusConditionTrue(gotAC.Status.Conditions, kueue.AdmissionCheckActive)).To(BeTrue())
-
-					gotCQ := &kueue.ClusterQueue{}
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), gotCQ)).To(Succeed())
-					g.Expect(apimeta.IsStatusConditionTrue(gotCQ.Status.Conditions, kueue.ClusterQueueActive)).To(BeTrue())
-				}).Should(Succeed())
+				expectActiveQueueing(ctx, ac, cq)
 
 				By("submitting a suspended 2-node JobSet requiring co-location within one NVLink clique")
 				workersJobSpec := utiltesting.MakeJob("", "").
@@ -1188,7 +1187,7 @@ var _ = Describe("Manager", Ordered, func() {
 					TerminationGracePeriod(1).
 					Container(trainerContainerName, podResources, podResources).
 					Image(workloadTestImage).
-					Command("/bin/sh", "-c", "trap 'exit 0' TERM; sleep 3600 & wait").
+					Command("/bin/sh", "-c", sleepUntilTermScript).
 					Obj().Spec
 				js := utiltesting.MakeJobSet(jsName, ns.Name).
 					Queue(lqName).
@@ -1302,15 +1301,7 @@ var _ = Describe("Manager", Ordered, func() {
 				}).Should(Succeed())
 
 				By("verifying both running Pods see only channel0 under /dev/nvidia-caps-imex-channels")
-				for _, podName := range podNames {
-					Eventually(func(g Gomega) {
-						cmd := exec.CommandContext(ctx, "kubectl", "exec", "-n", ns.Name, podName,
-							"-c", trainerContainerName, "--", "ls", imexChannelDir)
-						out, err := utils.Run(cmd)
-						g.Expect(err).NotTo(HaveOccurred())
-						g.Expect(strings.Fields(out)).To(Equal([]string{imexChannelZero}))
-					}, time.Minute, 2*time.Second).Should(Succeed())
-				}
+				expectIMEXChannelZero(ctx, ns.Name, podNames...)
 
 				By("deleting the JobSet and verifying clean ComputeDomain, IMEX DaemonSet, and node-label teardown")
 				Expect(client.IgnoreNotFound(
@@ -1320,7 +1311,7 @@ var _ = Describe("Manager", Ordered, func() {
 				expectComputeDomainTornDown(ctx, &createdCD, scheduledNodes...)
 			})
 
-		It("should recover from an orphan ComputeDomain and dangling node labels", func(ctx SpecContext) {
+		It("should recover from an orphan ComputeDomain and preserve unmanaged ones", func(ctx SpecContext) {
 			const (
 				danglingCDUID = "00000000-0000-0000-0000-00000000dead"
 				rfName        = kueue.ResourceFlavorReference("gb200-orphan-e2e")
@@ -1399,18 +1390,27 @@ var _ = Describe("Manager", Ordered, func() {
 				utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
 			})
 
-			By("creating an unmanaged ComputeDomain so the DRA driver attaches its finalizer, RCT, and IMEX DaemonSet")
+			By("creating an unmanaged ComputeDomain that must remain untouched by orphan cleanup")
+			unmanagedCD := utiltesting.MakeComputeDomain("unmanaged-cd-e2e", ns.Name).Obj()
+			Expect(k8sClient.Create(ctx, unmanagedCD)).To(Succeed())
+			DeferCleanup(func(ctx SpecContext) {
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, unmanagedCD, true)
+			})
+
+			By("creating an orphan candidate ComputeDomain so the DRA driver attaches its finalizer, RCT, and IMEX DaemonSet")
 			orphanCD := utiltesting.MakeComputeDomain("orphan-cd-e2e", ns.Name).Obj()
 			Expect(k8sClient.Create(ctx, orphanCD)).To(Succeed())
 			orphanUID = string(orphanCD.UID)
 
 			Eventually(func(g Gomega) {
-				gotCD := &nvv1beta1.ComputeDomain{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(orphanCD), gotCD)).To(Succeed())
-				g.Expect(gotCD.Finalizers).To(ContainElement(constants.DriverComputeDomainLabel))
+				for _, cd := range []*nvv1beta1.ComputeDomain{unmanagedCD, orphanCD} {
+					gotCD := &nvv1beta1.ComputeDomain{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), gotCD)).To(Succeed())
+					g.Expect(gotCD.Finalizers).To(ContainElement(constants.DriverComputeDomainLabel))
 
-				gotRCT := &resourcev1.ResourceClaimTemplate{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(orphanCD), gotRCT)).To(Succeed())
+					gotRCT := &resourcev1.ResourceClaimTemplate{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), gotRCT)).To(Succeed())
+				}
 
 				dsList := &appsv1.DaemonSetList{}
 				g.Expect(k8sClient.List(
@@ -1447,6 +1447,18 @@ var _ = Describe("Manager", Ordered, func() {
 			By("verifying CleanupReconciler and the DRA driver remove the orphan CR, RCT, DaemonSet, and node label")
 			expectComputeDomainTornDown(ctx, orphanCD, targetNodeName)
 
+			By("verifying CleanupReconciler leaves the unmanaged ComputeDomain and its ResourceClaimTemplate untouched")
+			Consistently(func(g Gomega) {
+				gotCD := &nvv1beta1.ComputeDomain{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unmanagedCD), gotCD)).To(Succeed())
+				g.Expect(gotCD.DeletionTimestamp).To(BeNil())
+				g.Expect(gotCD.Labels).NotTo(HaveKey(constants.WorkloadUIDLabel))
+
+				gotRCT := &resourcev1.ResourceClaimTemplate{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unmanagedCD), gotRCT)).To(Succeed())
+				g.Expect(gotRCT.DeletionTimestamp).To(BeNil())
+			}, 5*time.Second, 500*time.Millisecond).WithContext(ctx).Should(Succeed())
+
 			By("injecting a standalone dangling ComputeDomain node label with no ComputeDomain CR")
 			Eventually(func(g Gomega) {
 				node := &corev1.Node{}
@@ -1459,20 +1471,12 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(k8sClient.Patch(ctx, node, patch)).To(Succeed())
 			}).Should(Succeed())
 
-			By("submitting a GPU Job pinned to the affected node and verifying stale label recovery and channel0")
+			By("creating the LocalQueue and waiting for AdmissionCheck and ClusterQueue to become Active")
 			lq := utiltesting.MakeLocalQueue(lqName, ns.Name).ClusterQueue(cqName).Obj()
 			Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+			expectActiveQueueing(ctx, ac, cq)
 
-			Eventually(func(g Gomega) {
-				gotAC := &kueue.AdmissionCheck{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), gotAC)).To(Succeed())
-				g.Expect(apimeta.IsStatusConditionTrue(gotAC.Status.Conditions, kueue.AdmissionCheckActive)).To(BeTrue())
-
-				gotCQ := &kueue.ClusterQueue{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), gotCQ)).To(Succeed())
-				g.Expect(apimeta.IsStatusConditionTrue(gotCQ.Status.Conditions, kueue.ClusterQueueActive)).To(BeTrue())
-			}).Should(Succeed())
-
+			By("submitting a GPU Job pinned to the affected node")
 			job := utiltesting.MakeJob(jobName, ns.Name).
 				Queue(lqName).
 				Suspend(true).
@@ -1481,59 +1485,15 @@ var _ = Describe("Manager", Ordered, func() {
 				TerminationGracePeriod(1).
 				Container(trainerContainerName, podResources, podResources).
 				Image(workloadTestImage).
-				Command("/bin/sh", "-c", "trap 'exit 0' TERM; sleep 3600 & wait").
+				Command("/bin/sh", "-c", sleepUntilTermScript).
 				Obj()
 			Expect(k8sClient.Create(ctx, job)).To(Succeed())
 
-			var recoveredCD nvv1beta1.ComputeDomain
-			var recoveredPodName string
-			Eventually(func(g Gomega) {
-				wlList := &kueue.WorkloadList{}
-				g.Expect(k8sClient.List(
-					ctx, wlList,
-					client.InNamespace(ns.Name),
-					client.MatchingLabels{jobUIDLabel: string(job.UID)},
-				)).To(Succeed())
-				g.Expect(wlList.Items).To(HaveLen(1))
-				gotWL := wlList.Items[0]
-				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeTrue())
+			By("verifying the recovery Job replaces the stale node label and runs with a Ready ComputeDomain")
+			_, recoveredCD, recoveredPods := expectJobRunningWithComputeDomain(ctx, job, []string{targetNodeName})
 
-				cdList := &nvv1beta1.ComputeDomainList{}
-				g.Expect(k8sClient.List(
-					ctx, cdList,
-					client.InNamespace(ns.Name),
-					client.MatchingLabels{constants.WorkloadUIDLabel: string(gotWL.UID)},
-				)).To(Succeed())
-				g.Expect(cdList.Items).To(HaveLen(1))
-				recoveredCD = cdList.Items[0]
-				g.Expect(recoveredCD.Status.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
-				g.Expect(recoveredCD.Status.Nodes).To(HaveLen(1))
-				g.Expect(recoveredCD.Status.Nodes[0].Name).To(Equal(targetNodeName))
-				g.Expect(recoveredCD.Status.Nodes[0].Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
-
-				podList := &corev1.PodList{}
-				g.Expect(k8sClient.List(
-					ctx, podList,
-					client.InNamespace(ns.Name),
-					client.MatchingLabels{"job-name": jobName},
-				)).To(Succeed())
-				g.Expect(podList.Items).To(HaveLen(1))
-				g.Expect(podList.Items[0].Status.Phase).To(Equal(corev1.PodRunning))
-				g.Expect(podList.Items[0].Spec.NodeName).To(Equal(targetNodeName))
-
-				node := &corev1.Node{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: targetNodeName}, node)).To(Succeed())
-				g.Expect(node.Labels).To(HaveKeyWithValue(constants.DriverComputeDomainLabel, string(recoveredCD.UID)))
-				recoveredPodName = podList.Items[0].Name
-			}).Should(Succeed())
-
-			Eventually(func(g Gomega) {
-				cmd := exec.CommandContext(ctx, "kubectl", "exec", "-n", ns.Name, recoveredPodName,
-					"-c", trainerContainerName, "--", "ls", imexChannelDir)
-				out, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(strings.Fields(out)).To(Equal([]string{imexChannelZero}))
-			}, time.Minute, 2*time.Second).Should(Succeed())
+			By("verifying the recovery Job Pod sees only channel0 under /dev/nvidia-caps-imex-channels")
+			expectIMEXChannelZero(ctx, ns.Name, recoveredPods...)
 
 			By("deleting the recovery Job and verifying final ComputeDomain and node-label teardown")
 			Expect(client.IgnoreNotFound(
@@ -1542,8 +1502,577 @@ var _ = Describe("Manager", Ordered, func() {
 			utils.ExpectObjectToBeDeleted(ctx, k8sClient, job, false)
 			expectComputeDomainTornDown(ctx, &recoveredCD, targetNodeName)
 		})
+
+		It("should isolate two concurrent JobSets across racks and tear down only the completed ComputeDomain",
+			func(ctx SpecContext) {
+				const (
+					topoName         = kueue.TopologyReference("nvlink-two-rack-e2e")
+					rfName           = kueue.ResourceFlavorReference("gb200-two-rack-e2e")
+					acName           = kueue.AdmissionCheckReference("compute-domain-two-rack-e2e")
+					cqName           = kueue.ClusterQueueReference("gb200-two-rack-cq-e2e")
+					lqName           = "gb200-two-rack-lq-e2e"
+					jsAName          = "rack-a-jobset-e2e"
+					jsBName          = "rack-b-jobset-e2e"
+					replicatedJobKey = "workers"
+				)
+				podResources := corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("100m"),
+					corev1.ResourceMemory: resource.MustParse("64Mi"),
+					gpuResource:           resource.MustParse("4"),
+				}
+
+				By("creating two-rack TAS queueing resources")
+				topo := utiltesting.MakeTopology(string(topoName)).
+					Levels(gpuCliqueLabelKey, corev1.LabelHostname).
+					Obj()
+				Expect(k8sClient.Create(ctx, topo)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, topo, true)
+				})
+
+				rf := utiltesting.MakeResourceFlavor(string(rfName)).
+					NodeLabel(mokkaWorkerLabelKey, mokkaWorkerLabelValue).
+					TopologyName(topoName).
+					Obj()
+				Expect(k8sClient.Create(ctx, rf)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, rf, true)
+				})
+
+				ac := utiltesting.MakeAdmissionCheck(string(acName)).
+					ControllerName(constants.ControllerName).
+					Obj()
+				Expect(k8sClient.Create(ctx, ac)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
+				})
+
+				cq := utiltesting.MakeClusterQueue(string(cqName)).
+					ResourceGroup(
+						utiltesting.MakeFlavorQuotas(rfName).
+							Resource(corev1.ResourceCPU, "16").
+							Resource(corev1.ResourceMemory, "16Gi").
+							Resource(gpuResource, "16").
+							Obj(),
+					).
+					AdmissionCheckStrategy(kueue.AdmissionCheckStrategyRule{
+						Name:      acName,
+						OnFlavors: []kueue.ResourceFlavorReference{rfName},
+					}).
+					Obj()
+				Expect(k8sClient.Create(ctx, cq)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+				})
+
+				ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-tworack-"}
+				Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+				})
+
+				lq := utiltesting.MakeLocalQueue(lqName, ns.Name).ClusterQueue(cqName).Obj()
+				Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+
+				By("waiting for AdmissionCheck and ClusterQueue to become Active")
+				expectActiveQueueing(ctx, ac, cq)
+
+				By("submitting two suspended 2-node x 4-GPU JobSets concurrently")
+				workersJobSpec := utiltesting.MakeJob("", "").
+					Parallelism(2).
+					Completions(2).
+					PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, gpuCliqueLabelKey).
+					TerminationGracePeriod(1).
+					Container(trainerContainerName, podResources, podResources).
+					Image(workloadTestImage).
+					Command("/bin/sh", "-c", sleepUntilTermScript).
+					Obj().Spec
+				jsA := utiltesting.MakeJobSet(jsAName, ns.Name).
+					Queue(lqName).
+					Suspend(true).
+					ReplicatedJob(replicatedJobKey, 1, workersJobSpec).
+					Obj()
+				jsB := utiltesting.MakeJobSet(jsBName, ns.Name).
+					Queue(lqName).
+					Suspend(true).
+					ReplicatedJob(replicatedJobKey, 1, *workersJobSpec.DeepCopy()).
+					Obj()
+				Expect(k8sClient.Create(ctx, jsA)).To(Succeed())
+				Expect(k8sClient.Create(ctx, jsB)).To(Succeed())
+
+				jobSets := [2]*jobset.JobSet{jsA, jsB}
+				var (
+					wls     [2]kueue.Workload
+					cds     [2]nvv1beta1.ComputeDomain
+					cliques [2]string
+					pods    [2][]string
+					nodes   [2]sets.Set[string]
+				)
+
+				By("verifying Kueue admits both JobSets and creates distinct Ready ComputeDomains")
+				Eventually(func(g Gomega) {
+					for i, js := range jobSets {
+						wlList := &kueue.WorkloadList{}
+						g.Expect(k8sClient.List(
+							ctx, wlList,
+							client.InNamespace(ns.Name),
+							client.MatchingLabels{jobUIDLabel: string(js.UID)},
+						)).To(Succeed())
+						g.Expect(wlList.Items).To(HaveLen(1))
+						g.Expect(apimeta.IsStatusConditionTrue(
+							wlList.Items[0].Status.Conditions, kueue.WorkloadAdmitted,
+						)).To(BeTrue())
+						wls[i] = wlList.Items[0]
+
+						cdList := &nvv1beta1.ComputeDomainList{}
+						g.Expect(k8sClient.List(
+							ctx, cdList,
+							client.InNamespace(ns.Name),
+							client.MatchingLabels{constants.WorkloadUIDLabel: string(wls[i].UID)},
+						)).To(Succeed())
+						g.Expect(cdList.Items).To(HaveLen(1))
+						g.Expect(cdList.Items[0].Status.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
+						g.Expect(cdList.Items[0].Status.Nodes).To(HaveLen(2))
+						cds[i] = cdList.Items[0]
+					}
+					g.Expect(cds[0].UID).NotTo(Equal(cds[1].UID))
+				}).WithContext(ctx).Should(Succeed())
+
+				By("verifying both JobSets run on separate NVLink cliques with isolated node labels and IMEX DaemonSets")
+				Eventually(func(g Gomega) {
+					for i, js := range jobSets {
+						podList := &corev1.PodList{}
+						g.Expect(k8sClient.List(
+							ctx, podList,
+							client.InNamespace(ns.Name),
+							client.MatchingLabels{jobset.JobSetNameKey: js.Name},
+						)).To(Succeed())
+						g.Expect(podList.Items).To(HaveLen(2))
+
+						podNames := make([]string, 0, 2)
+						nodesSet := sets.New[string]()
+						cliqueSet := sets.New[string]()
+						for j := range podList.Items {
+							pod := &podList.Items[j]
+							g.Expect(pod.Status.Phase).To(Equal(corev1.PodRunning))
+							g.Expect(pod.Spec.NodeName).NotTo(BeEmpty())
+							g.Expect(pod.Spec.ResourceClaims).To(ContainElement(corev1.PodResourceClaim{
+								Name:                      constants.PodResourceClaimName,
+								ResourceClaimTemplateName: new(cds[i].Name),
+							}))
+							node := &corev1.Node{}
+							g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, node)).To(Succeed())
+							g.Expect(node.Labels).To(HaveKeyWithValue(constants.DriverComputeDomainLabel, string(cds[i].UID)))
+							podNames = append(podNames, pod.Name)
+							nodesSet.Insert(pod.Spec.NodeName)
+							cliqueSet.Insert(node.Labels[gpuCliqueLabelKey])
+						}
+						g.Expect(nodesSet).To(HaveLen(2))
+						g.Expect(cliqueSet).To(HaveLen(1))
+
+						dsList := &appsv1.DaemonSetList{}
+						g.Expect(k8sClient.List(
+							ctx, dsList,
+							client.InNamespace(draDriverNamespace),
+							client.MatchingLabels{constants.DriverComputeDomainLabel: string(cds[i].UID)},
+						)).To(Succeed())
+						g.Expect(dsList.Items).To(HaveLen(1))
+						g.Expect(dsList.Items[0].Status.DesiredNumberScheduled).To(Equal(int32(2)))
+						g.Expect(dsList.Items[0].Status.NumberReady).To(Equal(int32(2)))
+
+						cliques[i] = cliqueSet.UnsortedList()[0]
+						pods[i] = podNames
+						nodes[i] = nodesSet
+					}
+					g.Expect(cliques[0]).NotTo(Equal(cliques[1]),
+						"expected concurrent JobSets on distinct NVLink cliques")
+					g.Expect(nodes[0].Intersection(nodes[1])).To(BeEmpty())
+				}).WithContext(ctx).Should(Succeed())
+
+				By("completing the first JobSet's Pods normally")
+				for _, podName := range pods[0] {
+					Eventually(func(g Gomega) {
+						pod := &corev1.Pod{}
+						g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: podName}, pod)).To(Succeed())
+						if pod.Status.Phase == corev1.PodSucceeded {
+							return
+						}
+						cmd := exec.CommandContext(ctx, "kubectl", "exec", "-n", ns.Name, podName,
+							"-c", trainerContainerName, "--", "kill", "-TERM", "1")
+						out, execErr := utils.Run(cmd)
+						g.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: podName}, pod)).To(Succeed())
+						g.Expect(pod.Status.Phase).To(Equal(corev1.PodSucceeded),
+							"expected Pod %s to succeed after SIGTERM (execErr=%v, out=%q)", podName, execErr, out)
+					}, time.Minute, time.Second).WithContext(ctx).Should(Succeed())
+				}
+
+				By("verifying the completed JobSet's Workload reaches Finished=True")
+				Eventually(func(g Gomega) {
+					latestWLA := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&wls[0]), latestWLA)).To(Succeed())
+					g.Expect(apimeta.IsStatusConditionTrue(latestWLA.Status.Conditions, kueue.WorkloadFinished)).To(BeTrue())
+				}).WithContext(ctx).Should(Succeed())
+
+				By("verifying the completed JobSet's ComputeDomain tears down cleanly")
+				expectComputeDomainTornDown(ctx, &cds[0], nodes[0].UnsortedList()...)
+
+				By("verifying the second rack's ComputeDomain, IMEX DaemonSet, Pods, and node labels stay Ready")
+				Consistently(func(g Gomega) {
+					gotCDB := &nvv1beta1.ComputeDomain{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cds[1]), gotCDB)).To(Succeed())
+					g.Expect(gotCDB.DeletionTimestamp).To(BeNil())
+					g.Expect(gotCDB.Status.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
+					g.Expect(gotCDB.Status.Nodes).To(HaveLen(2))
+					for _, cdNode := range gotCDB.Status.Nodes {
+						g.Expect(cdNode.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
+						g.Expect(cdNode.CliqueID).To(Equal(cliques[1]))
+					}
+
+					dsListB := &appsv1.DaemonSetList{}
+					g.Expect(k8sClient.List(
+						ctx, dsListB,
+						client.InNamespace(draDriverNamespace),
+						client.MatchingLabels{constants.DriverComputeDomainLabel: string(cds[1].UID)},
+					)).To(Succeed())
+					g.Expect(dsListB.Items).To(HaveLen(1))
+					g.Expect(dsListB.Items[0].Status.NumberReady).To(Equal(int32(2)))
+
+					podListB := &corev1.PodList{}
+					g.Expect(k8sClient.List(
+						ctx, podListB,
+						client.InNamespace(ns.Name),
+						client.MatchingLabels{jobset.JobSetNameKey: jsB.Name},
+					)).To(Succeed())
+					g.Expect(podListB.Items).To(HaveLen(2))
+					for i := range podListB.Items {
+						g.Expect(podListB.Items[i].Status.Phase).To(Equal(corev1.PodRunning))
+					}
+
+					for nodeName := range nodes[1] {
+						node := &corev1.Node{}
+						g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: nodeName}, node)).To(Succeed())
+						g.Expect(node.Labels).To(HaveKeyWithValue(constants.DriverComputeDomainLabel, string(cds[1].UID)))
+					}
+				}, 5*time.Second, time.Second).WithContext(ctx).Should(Succeed())
+
+				By("deleting the second JobSet and verifying clean final ComputeDomain teardown")
+				Expect(client.IgnoreNotFound(
+					k8sClient.Delete(ctx, jsB, client.PropagationPolicy(metav1.DeletePropagationBackground)),
+				)).To(Succeed())
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, jsB, false)
+				expectComputeDomainTornDown(ctx, &cds[1], nodes[1].UnsortedList()...)
+			})
+
+		It("should preempt a low-priority multi-node Job, tear down its ComputeDomain, and re-admit it",
+			func(ctx SpecContext) {
+				const (
+					lowPCName   = "compute-domain-low-e2e"
+					highPCName  = "compute-domain-high-e2e"
+					topoName    = kueue.TopologyReference("nvlink-preempt-e2e")
+					rfName      = kueue.ResourceFlavorReference("gb200-preempt-e2e")
+					acName      = kueue.AdmissionCheckReference("compute-domain-preempt-e2e")
+					cqName      = kueue.ClusterQueueReference("gb200-preempt-cq-e2e")
+					lqName      = "gb200-preempt-lq-e2e"
+					lowJobName  = "low-prio-job-e2e"
+					highJobName = "high-prio-job-e2e"
+				)
+				podResources := corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("100m"),
+					corev1.ResourceMemory: resource.MustParse("64Mi"),
+					gpuResource:           resource.MustParse("4"),
+				}
+
+				By("selecting one two-node NVLink clique to force preemption on the same physical GPUs")
+				gpuNodes := &corev1.NodeList{}
+				Expect(k8sClient.List(ctx, gpuNodes,
+					client.MatchingLabels{mokkaWorkerLabelKey: mokkaWorkerLabelValue},
+				)).To(Succeed())
+				Expect(gpuNodes.Items).NotTo(BeEmpty())
+				targetClique := gpuNodes.Items[0].Labels[gpuCliqueLabelKey]
+				Expect(targetClique).NotTo(BeEmpty())
+				var cliqueNodes []string
+				for i := range gpuNodes.Items {
+					if gpuNodes.Items[i].Labels[gpuCliqueLabelKey] == targetClique {
+						cliqueNodes = append(cliqueNodes, gpuNodes.Items[i].Name)
+					}
+				}
+				Expect(cliqueNodes).To(HaveLen(2))
+
+				By("creating PriorityClasses and single-rack TAS queueing resources with preemption enabled")
+				lowPC := &schedulingv1.PriorityClass{
+					Name:  lowPCName,
+					Value: 100,
+				}
+				Expect(k8sClient.Create(ctx, lowPC)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, lowPC, true)
+				})
+
+				highPC := &schedulingv1.PriorityClass{
+					Name:  highPCName,
+					Value: 1000,
+				}
+				Expect(k8sClient.Create(ctx, highPC)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, highPC, true)
+				})
+
+				topo := utiltesting.MakeTopology(string(topoName)).
+					Levels(gpuCliqueLabelKey, corev1.LabelHostname).
+					Obj()
+				Expect(k8sClient.Create(ctx, topo)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, topo, true)
+				})
+
+				rf := utiltesting.MakeResourceFlavor(string(rfName)).
+					NodeLabel(mokkaWorkerLabelKey, mokkaWorkerLabelValue).
+					NodeLabel(gpuCliqueLabelKey, targetClique).
+					TopologyName(topoName).
+					Obj()
+				Expect(k8sClient.Create(ctx, rf)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, rf, true)
+				})
+
+				ac := utiltesting.MakeAdmissionCheck(string(acName)).
+					ControllerName(constants.ControllerName).
+					Obj()
+				Expect(k8sClient.Create(ctx, ac)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
+				})
+
+				cq := utiltesting.MakeClusterQueue(string(cqName)).
+					ResourceGroup(
+						utiltesting.MakeFlavorQuotas(rfName).
+							Resource(corev1.ResourceCPU, "8").
+							Resource(corev1.ResourceMemory, "8Gi").
+							Resource(gpuResource, "8").
+							Obj(),
+					).
+					AdmissionCheckStrategy(kueue.AdmissionCheckStrategyRule{
+						Name:      acName,
+						OnFlavors: []kueue.ResourceFlavorReference{rfName},
+					}).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+					}).
+					Obj()
+				Expect(k8sClient.Create(ctx, cq)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+				})
+
+				ns := &corev1.Namespace{GenerateName: "compute-domain-e2e-preempt-"}
+				Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+				DeferCleanup(func(ctx SpecContext) {
+					utils.ExpectObjectToBeDeleted(ctx, k8sClient, ns, true)
+				})
+
+				lq := utiltesting.MakeLocalQueue(lqName, ns.Name).ClusterQueue(cqName).Obj()
+				Expect(k8sClient.Create(ctx, lq)).To(Succeed())
+
+				By("waiting for AdmissionCheck and ClusterQueue to become Active")
+				expectActiveQueueing(ctx, ac, cq)
+
+				By("submitting a low-priority 2-node x 4-GPU Job")
+				lowJob := utiltesting.MakeJob(lowJobName, ns.Name).
+					Queue(lqName).
+					Suspend(true).
+					Parallelism(2).
+					Completions(2).
+					PriorityClass(lowPCName).
+					PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, gpuCliqueLabelKey).
+					TerminationGracePeriod(1).
+					Container(trainerContainerName, podResources, podResources).
+					Image(workloadTestImage).
+					Command("/bin/sh", "-c", sleepUntilPreemptScript).
+					Obj()
+				Expect(k8sClient.Create(ctx, lowJob)).To(Succeed())
+
+				By("verifying the low-priority Job runs on the clique with a Ready ComputeDomain")
+				lowWL, lowCD, _ := expectJobRunningWithComputeDomain(ctx, lowJob, cliqueNodes)
+
+				By("submitting a high-priority 2-node x 4-GPU Job to preempt the low-priority Job")
+				highJob := utiltesting.MakeJob(highJobName, ns.Name).
+					Queue(lqName).
+					Suspend(true).
+					Parallelism(2).
+					Completions(2).
+					PriorityClass(highPCName).
+					PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, gpuCliqueLabelKey).
+					TerminationGracePeriod(1).
+					Container(trainerContainerName, podResources, podResources).
+					Image(workloadTestImage).
+					Command("/bin/sh", "-c", sleepUntilTermScript).
+					Obj()
+				Expect(k8sClient.Create(ctx, highJob)).To(Succeed())
+
+				By("verifying Kueue evicts the low-priority Workload due to preemption")
+				Eventually(func(g Gomega) {
+					latestLowWL := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&lowWL), latestLowWL)).To(Succeed())
+					evictedCond := apimeta.FindStatusCondition(latestLowWL.Status.Conditions, kueue.WorkloadEvicted)
+					g.Expect(evictedCond).NotTo(BeNil())
+					g.Expect(evictedCond.Status).To(Equal(metav1.ConditionTrue))
+					g.Expect(evictedCond.Reason).To(Equal(kueue.WorkloadEvictedByPreemption))
+					g.Expect(apimeta.IsStatusConditionTrue(latestLowWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeFalse())
+				}).WithContext(ctx).Should(Succeed())
+
+				By("verifying the evicted low-priority ComputeDomain tears down cleanly")
+				expectComputeDomainTornDown(ctx, &lowCD)
+
+				By("verifying the high-priority Job runs on the same rack with a fresh Ready ComputeDomain")
+				_, highCD, highPodNames := expectJobRunningWithComputeDomain(ctx, highJob, cliqueNodes)
+				Expect(highCD.UID).NotTo(Equal(lowCD.UID))
+
+				By("verifying both high-priority Job Pods see only channel0 under /dev/nvidia-caps-imex-channels")
+				expectIMEXChannelZero(ctx, ns.Name, highPodNames...)
+
+				By("deleting the high-priority Job and verifying its ComputeDomain tears down cleanly")
+				Expect(client.IgnoreNotFound(
+					k8sClient.Delete(ctx, highJob, client.PropagationPolicy(metav1.DeletePropagationBackground)),
+				)).To(Succeed())
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, highJob, false)
+				expectComputeDomainTornDown(ctx, &highCD)
+
+				By("verifying the low-priority Job re-admits on the same rack with a fresh Ready ComputeDomain")
+				_, reAdmittedCD, reAdmittedPods := expectJobRunningWithComputeDomain(ctx, lowJob, cliqueNodes)
+				Expect(reAdmittedCD.UID).NotTo(Equal(lowCD.UID))
+				Expect(reAdmittedCD.UID).NotTo(Equal(highCD.UID))
+
+				By("verifying both re-admitted low-priority Job Pods see only channel0 under /dev/nvidia-caps-imex-channels")
+				expectIMEXChannelZero(ctx, ns.Name, reAdmittedPods...)
+
+				By("deleting the re-admitted low-priority Job and verifying final ComputeDomain teardown")
+				Expect(client.IgnoreNotFound(
+					k8sClient.Delete(ctx, lowJob, client.PropagationPolicy(metav1.DeletePropagationBackground)),
+				)).To(Succeed())
+				utils.ExpectObjectToBeDeleted(ctx, k8sClient, lowJob, false)
+				expectComputeDomainTornDown(ctx, &reAdmittedCD, cliqueNodes...)
+			})
 	})
 })
+
+// expectActiveQueueing waits until both the AdmissionCheck and ClusterQueue report Active=True.
+func expectActiveQueueing(ctx context.Context, ac *kueue.AdmissionCheck, cq *kueue.ClusterQueue) {
+	GinkgoHelper()
+	Eventually(func(g Gomega) {
+		gotAC := &kueue.AdmissionCheck{}
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), gotAC)).To(Succeed())
+		g.Expect(apimeta.IsStatusConditionTrue(gotAC.Status.Conditions, kueue.AdmissionCheckActive)).To(BeTrue())
+
+		gotCQ := &kueue.ClusterQueue{}
+		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), gotCQ)).To(Succeed())
+		g.Expect(apimeta.IsStatusConditionTrue(gotCQ.Status.Conditions, kueue.ClusterQueueActive)).To(BeTrue())
+	}).WithContext(ctx).Should(Succeed())
+}
+
+// expectJobRunningWithComputeDomain waits until job's Workload is admitted, its ComputeDomain and IMEX
+// DaemonSet are Ready on expectedNodes, and one active Running Pod per node carries the ComputeDomain claim.
+func expectJobRunningWithComputeDomain(
+	ctx context.Context,
+	job *batchv1.Job,
+	expectedNodes []string,
+) (kueue.Workload, nvv1beta1.ComputeDomain, []string) {
+	GinkgoHelper()
+	Expect(job).NotTo(BeNil())
+	Expect(job.UID).NotTo(BeEmpty())
+	Expect(expectedNodes).NotTo(BeEmpty())
+
+	var (
+		gotWL        kueue.Workload
+		gotCD        nvv1beta1.ComputeDomain
+		runningNames []string
+	)
+	Eventually(func(g Gomega) {
+		wlList := &kueue.WorkloadList{}
+		g.Expect(k8sClient.List(
+			ctx, wlList,
+			client.InNamespace(job.Namespace),
+			client.MatchingLabels{jobUIDLabel: string(job.UID)},
+		)).To(Succeed())
+		g.Expect(wlList.Items).To(HaveLen(1))
+		wl := wlList.Items[0]
+		g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadAdmitted)).To(BeTrue())
+
+		cdList := &nvv1beta1.ComputeDomainList{}
+		g.Expect(k8sClient.List(
+			ctx, cdList,
+			client.InNamespace(job.Namespace),
+			client.MatchingLabels{constants.WorkloadUIDLabel: string(wl.UID)},
+		)).To(Succeed())
+		g.Expect(cdList.Items).To(HaveLen(1))
+		cd := cdList.Items[0]
+		g.Expect(cd.Status.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
+		g.Expect(cd.Status.Nodes).To(HaveLen(len(expectedNodes)))
+		cdNodeNames := make([]string, 0, len(cd.Status.Nodes))
+		for _, cdNode := range cd.Status.Nodes {
+			g.Expect(cdNode.Status).To(Equal(nvv1beta1.ComputeDomainStatusReady))
+			cdNodeNames = append(cdNodeNames, cdNode.Name)
+		}
+		g.Expect(cdNodeNames).To(ConsistOf(expectedNodes))
+
+		podList := &corev1.PodList{}
+		g.Expect(k8sClient.List(
+			ctx, podList,
+			client.InNamespace(job.Namespace),
+			client.MatchingLabels{jobNameLabel: job.Name},
+		)).To(Succeed())
+		var activePods []string
+		scheduledNodes := sets.New[string]()
+		for i := range podList.Items {
+			pod := &podList.Items[i]
+			if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
+				continue
+			}
+			g.Expect(pod.Spec.NodeName).NotTo(BeEmpty())
+			g.Expect(pod.Spec.ResourceClaims).To(ContainElement(corev1.PodResourceClaim{
+				Name:                      constants.PodResourceClaimName,
+				ResourceClaimTemplateName: new(cd.Name),
+			}))
+			node := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, node)).To(Succeed())
+			g.Expect(node.Labels).To(HaveKeyWithValue(constants.DriverComputeDomainLabel, string(cd.UID)))
+			activePods = append(activePods, pod.Name)
+			scheduledNodes.Insert(pod.Spec.NodeName)
+		}
+		g.Expect(activePods).To(HaveLen(len(expectedNodes)))
+		g.Expect(scheduledNodes.UnsortedList()).To(ConsistOf(expectedNodes))
+
+		dsList := &appsv1.DaemonSetList{}
+		g.Expect(k8sClient.List(
+			ctx, dsList,
+			client.InNamespace(draDriverNamespace),
+			client.MatchingLabels{constants.DriverComputeDomainLabel: string(cd.UID)},
+		)).To(Succeed())
+		g.Expect(dsList.Items).To(HaveLen(1))
+		g.Expect(dsList.Items[0].Status.DesiredNumberScheduled).To(Equal(int32(len(expectedNodes))))
+		g.Expect(dsList.Items[0].Status.NumberReady).To(Equal(int32(len(expectedNodes))))
+
+		gotWL = wl
+		gotCD = cd
+		runningNames = activePods
+	}).WithContext(ctx).Should(Succeed())
+
+	return gotWL, gotCD, runningNames
+}
+
+// expectIMEXChannelZero verifies each Pod's trainer container exposes only channel0 under imexChannelDir.
+func expectIMEXChannelZero(ctx context.Context, nsName string, podNames ...string) {
+	GinkgoHelper()
+	Expect(podNames).NotTo(BeEmpty())
+	for _, podName := range podNames {
+		Eventually(func(g Gomega) {
+			cmd := exec.CommandContext(ctx, "kubectl", "exec", "-n", nsName, podName,
+				"-c", trainerContainerName, "--", "ls", imexChannelDir)
+			out, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.Fields(out)).To(Equal([]string{imexChannelZero}))
+		}, time.Minute, 2*time.Second).WithContext(ctx).Should(Succeed())
+	}
+}
 
 // expectComputeDomainTornDown waits until the ComputeDomain, its driver-managed ResourceClaimTemplate,
 // its IMEX DaemonSet, and the ComputeDomain label on every node in nodeNames are removed.
