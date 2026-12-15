@@ -1451,13 +1451,19 @@ func TestWorkloadCleanupPredicate(t *testing.T) {
 				Obj(),
 			want: true,
 		},
+		"RequeueState.Count increment while unreserved is ignored": {
+			eventKind: predicateEventUpdate,
+			objOld:    baseWL.Clone().RemoveCondition(kueue.WorkloadQuotaReserved).Obj(),
+			objNew:    baseWL.Clone().RemoveCondition(kueue.WorkloadQuotaReserved).RequeueState(1, &now).Obj(),
+			want:      false,
+		},
 		"PodsReady condition update is ignored": {
 			eventKind: predicateEventUpdate,
 			objOld:    baseWL.Clone().Obj(),
 			objNew: baseWL.Clone().Condition(metav1.Condition{
 				Type:               kueue.WorkloadPodsReady,
 				Status:             metav1.ConditionTrue,
-				Reason:             "PodsReady",
+				Reason:             kueue.WorkloadPodsReady,
 				LastTransitionTime: metav1.NewTime(now),
 			}).Obj(),
 			want: false,

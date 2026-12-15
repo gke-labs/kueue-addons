@@ -462,10 +462,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			).
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
-		priorCurrentKey := controller.ComputeActivationKey(
-			utiltesting.FromWorkload(wlUpdate).SchedulingStatsEviction("Preempted", "", 1).Obj(),
-			&wlUpdate.Status.AdmissionChecks[0],
-		)
+		priorCurrentKey := controller.ComputeActivationKey(wlUpdate, &wlUpdate.Status.AdmissionChecks[0])
 
 		ginkgo.By("waiting for the manager cache to observe the Workload status")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -502,6 +499,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			current := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
 			pending := utiltesting.FromWorkload(current).
+				SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
 				AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
 				Obj()
 			g.Expect(k8sClient.Status().Update(ctx, pending)).To(gomega.Succeed())
@@ -805,10 +803,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			AdmissionChecks(readyCheck.Clone().Obj()).
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
-		priorActivationKey := controller.ComputeActivationKey(
-			utiltesting.FromWorkload(wlUpdate).SchedulingStatsEviction("Preempted", "", 1).Obj(),
-			&wlUpdate.Status.AdmissionChecks[0],
-		)
+		priorActivationKey := controller.ComputeActivationKey(wlUpdate, &wlUpdate.Status.AdmissionChecks[0])
 
 		pod := utiltesting.MakePod("worker-recover", ns.Name).
 			Label(constants.PodComputeDomainLabel, cdName).
@@ -842,6 +837,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			current := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
 			pending := utiltesting.FromWorkload(current).
+				SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
 				AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
 				Obj()
 			g.Expect(k8sClient.Status().Update(ctx, pending)).To(gomega.Succeed())

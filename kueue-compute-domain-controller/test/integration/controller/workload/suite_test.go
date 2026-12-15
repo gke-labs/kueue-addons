@@ -50,6 +50,7 @@ const (
 
 var (
 	k8sClient client.Client
+	mgrClient client.Client
 	testEnv   *envtest.Environment
 	cancelMgr context.CancelFunc
 	mgrDone   chan struct{}
@@ -94,6 +95,7 @@ var _ = ginkgo.BeforeSuite(func() {
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	mgrClient = mgr.GetClient()
 
 	var mgrCtx context.Context
 	mgrCtx, cancelMgr = context.WithCancel(context.Background())

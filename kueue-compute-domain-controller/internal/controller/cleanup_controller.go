@@ -558,11 +558,12 @@ func workloadCleanupPredicate() predicate.TypedPredicate[*kueue.Workload] {
 				apimeta.IsStatusConditionTrue(e.ObjectNew.Status.Conditions, kueue.WorkloadEvicted) {
 				return true
 			}
-			if apimeta.IsStatusConditionTrue(e.ObjectOld.Status.Conditions, kueue.WorkloadQuotaReserved) !=
-				apimeta.IsStatusConditionTrue(e.ObjectNew.Status.Conditions, kueue.WorkloadQuotaReserved) {
+			oldQuotaReserved := apimeta.IsStatusConditionTrue(e.ObjectOld.Status.Conditions, kueue.WorkloadQuotaReserved)
+			newQuotaReserved := apimeta.IsStatusConditionTrue(e.ObjectNew.Status.Conditions, kueue.WorkloadQuotaReserved)
+			if oldQuotaReserved != newQuotaReserved {
 				return true
 			}
-			if computeWorkloadReservationKey(e.ObjectOld) != computeWorkloadReservationKey(e.ObjectNew) {
+			if newQuotaReserved && computeWorkloadReservationKey(e.ObjectOld) != computeWorkloadReservationKey(e.ObjectNew) {
 				return true
 			}
 			return !apiequality.Semantic.DeepEqual(e.ObjectOld.Status.AdmissionChecks, e.ObjectNew.Status.AdmissionChecks)

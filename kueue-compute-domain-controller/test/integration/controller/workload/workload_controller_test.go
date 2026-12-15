@@ -648,10 +648,10 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
 
-		// Create a pre-activated CD and matching RCT while the Workload is still Evicted so
-		// the controller neither creates another CD nor activates this one itself. Stamp the
-		// activation key matching the post-clear status so bumping Workload ResourceVersion
-		// does not invalidate resume.
+		// Create a pre-activated CD while the Workload is still Evicted so the controller
+		// neither creates another CD nor activates this one itself. Stamp the activation key
+		// matching the post-clear status, and withhold the matching RCT until after the
+		// unrelated annotation patch is cached so the RV bump happens while Pending.
 		wlNoQuota := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wlNoQuota)).To(gomega.Succeed())
 		wlReadyToResume := utiltesting.FromWorkload(wlNoQuota).
@@ -664,16 +664,10 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, resumedCD)).To(gomega.Succeed())
 
-		rct := utiltesting.MakeResourceClaimTemplate(resumedCD.Name, ns.Name).
-			ComputeDomainUID(resumedCD.UID).
-			WorkloadTarget().
-			Obj()
-		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
-
 		gomega.Expect(k8sClient.Status().Update(ctx, wlReadyToResume)).To(gomega.Succeed())
 
-		// Bump Workload ResourceVersion with an unrelated annotation to prove resume does not
-		// depend on Workload ResourceVersion.
+		// Bump Workload ResourceVersion with an unrelated annotation and wait for the manager
+		// cache to observe it while the check is still Pending.
 		patchedWL := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), patchedWL)).To(gomega.Succeed())
 		patch := client.MergeFrom(patchedWL.DeepCopy())
@@ -682,6 +676,21 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		}
 		patchedWL.Annotations["test.kueue-addons.gke.io/rv-bump"] = "1"
 		gomega.Expect(k8sClient.Patch(ctx, patchedWL, patch)).To(gomega.Succeed())
+		patchedRV := patchedWL.ResourceVersion
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			cachedWL := &kueue.Workload{}
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(wl), cachedWL)).To(gomega.Succeed())
+			g.Expect(cachedWL.ResourceVersion).To(gomega.Equal(patchedRV))
+			g.Expect(cachedWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			g.Expect(cachedWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStatePending))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		rct := utiltesting.MakeResourceClaimTemplate(resumedCD.Name, ns.Name).
+			ComputeDomainUID(resumedCD.UID).
+			WorkloadTarget().
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			gotWL := &kueue.Workload{}

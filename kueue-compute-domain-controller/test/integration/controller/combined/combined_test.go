@@ -152,136 +152,160 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 	})
 
-	ginkgo.It(
-		"keeps activated ComputeDomain across benign bumps and recovers after eviction",
-		func(ctx ginkgo.SpecContext) {
-			now := time.Now().UTC()
+	ginkgo.It("keeps activated CD across benign bumps and recovers after eviction", func(ctx ginkgo.SpecContext) {
+		now := time.Now().UTC()
 
-			ginkgo.By("creating a GPU Workload with QuotaReserved and waiting for unactivated cd1")
-			wl := utiltesting.MakeWorkload("wl-post-conflict", ns.Name).
-				PodSets(utiltesting.MakePodSet(combinedWorkersPodSet, 1).Container(combinedContainerName, gpuOne, gpuOne).Obj()).
-				Obj()
-			gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
-
-			wlUpdate := utiltesting.FromWorkload(wl).
-				ReserveQuotaAt(utiltesting.MakeAdmission(combinedClusterQueue).PodSet(combinedWorkersPodSet, 1).Obj(), now).
-				AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
-				Obj()
-			gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
-
-			var cd1 nvv1beta1.ComputeDomain
-			gomega.Eventually(func(g gomega.Gomega) {
-				cdList := &nvv1beta1.ComputeDomainList{}
-				g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
-				g.Expect(cdList.Items).To(gomega.HaveLen(1))
-				cd1 = cdList.Items[0]
-				g.Expect(cd1.Annotations).NotTo(gomega.HaveKey(constants.ActivatedAnnotation))
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			ginkgo.By("stamping cd1 with the current activation key and verifying Cleanup keeps it across benign updates")
-			currentWL := &kueue.Workload{}
-			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), currentWL)).To(gomega.Succeed())
-			matchedRV := currentWL.ResourceVersion
-			activationKey := controller.ComputeActivationKey(currentWL, &currentWL.Status.AdmissionChecks[0])
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				cachedWL := &kueue.Workload{}
-				g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(wl), cachedWL)).To(gomega.Succeed())
-				g.Expect(cachedWL.ResourceVersion).To(gomega.Equal(matchedRV))
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				gotCD := &nvv1beta1.ComputeDomain{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), gotCD)).To(gomega.Succeed())
-				patch := client.MergeFrom(gotCD.DeepCopy())
-				if gotCD.Annotations == nil {
-					gotCD.Annotations = make(map[string]string, 1)
-				}
-				gotCD.Annotations[constants.ActivatedAnnotation] = activationKey
-				g.Expect(k8sClient.Patch(ctx, gotCD, patch)).To(gomega.Succeed())
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				latestWL := &kueue.Workload{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
-				patch := client.MergeFrom(latestWL.DeepCopy())
-				if latestWL.Annotations == nil {
-					latestWL.Annotations = make(map[string]string, 1)
-				}
-				latestWL.Annotations["test.kueue-addons.gke.io/rv-bump"] = "1"
-				g.Expect(k8sClient.Patch(ctx, latestWL, patch)).To(gomega.Succeed())
-				g.Expect(latestWL.ResourceVersion).NotTo(gomega.Equal(matchedRV))
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				latestWL := &kueue.Workload{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
-				otherCheck := utiltesting.MakeAdmissionCheckState("other-check").
-					State(kueue.CheckStateReady).
-					LastTransitionTime(now).
-					Obj()
-				updated := utiltesting.FromWorkload(latestWL).
-					AdmissionChecks(latestWL.Status.AdmissionChecks[0], otherCheck).
-					Obj()
-				g.Expect(k8sClient.Status().Update(ctx, updated)).To(gomega.Succeed())
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			gomega.Consistently(func(g gomega.Gomega) {
-				gotCD := &nvv1beta1.ComputeDomain{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), gotCD)).To(gomega.Succeed())
-				g.Expect(gotCD.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
-				g.Expect(gotCD.Annotations).To(gomega.HaveKeyWithValue(constants.ActivatedAnnotation, activationKey))
-			}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
-
-			ginkgo.By("advancing the Workload admission cycle with an eviction stat to trigger recovery")
-			gomega.Eventually(func(g gomega.Gomega) {
-				latestWL := &kueue.Workload{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
-				advanced := utiltesting.FromWorkload(latestWL).
-					SchedulingStatsEviction("Preempted", "", 1).
-					EvictedFalseAt(now).
-					AdmissionChecks(latestWL.Status.AdmissionChecks[0]).
-					Obj()
-				g.Expect(k8sClient.Status().Update(ctx, advanced)).To(gomega.Succeed())
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			ginkgo.By("verifying Cleanup deletes cd1 and WorkloadReconciler creates fresh cd2")
-			var cd2 nvv1beta1.ComputeDomain
-			gomega.Eventually(func(g gomega.Gomega) {
-				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), &nvv1beta1.ComputeDomain{})
-				g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
-
-				cdList := &nvv1beta1.ComputeDomainList{}
-				g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
-				g.Expect(cdList.Items).To(gomega.HaveLen(1))
-				g.Expect(cdList.Items[0].Name).NotTo(gomega.Equal(cd1.Name))
-				cd2 = cdList.Items[0]
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			ginkgo.By("creating the matching ResourceClaimTemplate for cd2 and verifying Ready and persistence")
-			rct2 := utiltesting.MakeResourceClaimTemplate(cd2.Name, ns.Name).
-				ComputeDomainUID(cd2.UID).
-				WorkloadTarget().
-				Obj()
-			gomega.Expect(k8sClient.Create(ctx, rct2)).To(gomega.Succeed())
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				gotWL := &kueue.Workload{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
-				g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
-				g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
-				g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates).To(gomega.HaveLen(1))
-				g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates[0].Labels).To(
-					gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, cd2.Name),
-				)
-			}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
-
-			gomega.Consistently(func(g gomega.Gomega) {
-				gotCD := &nvv1beta1.ComputeDomain{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd2), gotCD)).To(gomega.Succeed())
-				g.Expect(gotCD.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
-			}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
+		const otherControllerName = "example.com/other-controller"
+		otherACName := kueue.AdmissionCheckReference("other-" + ns.Name)
+		otherAC := utiltesting.MakeAdmissionCheck(string(otherACName)).
+			ControllerName(otherControllerName).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, otherAC)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, otherAC))).To(gomega.Succeed())
 		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			cached := &kueue.AdmissionCheck{}
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(otherAC), cached)).To(gomega.Succeed())
+			g.Expect(cached.Spec.ControllerName).To(gomega.Equal(otherControllerName))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("creating a GPU Workload with QuotaReserved and waiting for unactivated cd1")
+		wl := utiltesting.MakeWorkload("wl-post-conflict", ns.Name).
+			PodSets(utiltesting.MakePodSet(combinedWorkersPodSet, 1).Container(combinedContainerName, gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		wlUpdate := utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(combinedClusterQueue).PodSet(combinedWorkersPodSet, 1).Obj(), now).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
+
+		var cd1 nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			cd1 = cdList.Items[0]
+			g.Expect(cd1.Annotations).NotTo(gomega.HaveKey(constants.ActivatedAnnotation))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("stamping cd1 with the current activation key and verifying Cleanup keeps it across benign updates")
+		currentWL := &kueue.Workload{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), currentWL)).To(gomega.Succeed())
+		matchedRV := currentWL.ResourceVersion
+		activationKey := controller.ComputeActivationKey(currentWL, &currentWL.Status.AdmissionChecks[0])
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			cachedWL := &kueue.Workload{}
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(wl), cachedWL)).To(gomega.Succeed())
+			g.Expect(cachedWL.ResourceVersion).To(gomega.Equal(matchedRV))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotCD := &nvv1beta1.ComputeDomain{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), gotCD)).To(gomega.Succeed())
+			patch := client.MergeFrom(gotCD.DeepCopy())
+			if gotCD.Annotations == nil {
+				gotCD.Annotations = make(map[string]string, 1)
+			}
+			gotCD.Annotations[constants.ActivatedAnnotation] = activationKey
+			g.Expect(k8sClient.Patch(ctx, gotCD, patch)).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			latestWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
+			patch := client.MergeFrom(latestWL.DeepCopy())
+			if latestWL.Annotations == nil {
+				latestWL.Annotations = make(map[string]string, 1)
+			}
+			latestWL.Annotations["test.kueue-addons.gke.io/rv-bump"] = "1"
+			g.Expect(k8sClient.Patch(ctx, latestWL, patch)).To(gomega.Succeed())
+			g.Expect(latestWL.ResourceVersion).NotTo(gomega.Equal(matchedRV))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		var bumpedRV string
+		gomega.Eventually(func(g gomega.Gomega) {
+			latestWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
+			otherCheck := utiltesting.MakeAdmissionCheckState(otherACName).
+				State(kueue.CheckStateReady).
+				LastTransitionTime(now).
+				Obj()
+			updated := utiltesting.FromWorkload(latestWL).
+				AdmissionChecks(latestWL.Status.AdmissionChecks[0], otherCheck).
+				Obj()
+			g.Expect(k8sClient.Status().Update(ctx, updated)).To(gomega.Succeed())
+			bumpedRV = updated.ResourceVersion
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			cachedWL := &kueue.Workload{}
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(wl), cachedWL)).To(gomega.Succeed())
+			g.Expect(cachedWL.ResourceVersion).To(gomega.Equal(bumpedRV))
+			g.Expect(cachedWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			gotCD := &nvv1beta1.ComputeDomain{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), gotCD)).To(gomega.Succeed())
+			g.Expect(gotCD.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
+			g.Expect(gotCD.Annotations).To(gomega.HaveKeyWithValue(constants.ActivatedAnnotation, activationKey))
+		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("advancing the Workload admission cycle with an eviction stat to trigger recovery")
+		gomega.Eventually(func(g gomega.Gomega) {
+			latestWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
+			advanced := utiltesting.FromWorkload(latestWL).
+				SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
+				Obj()
+			g.Expect(k8sClient.Status().Update(ctx, advanced)).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("verifying Cleanup deletes cd1 and WorkloadReconciler creates fresh cd2")
+		var cd2 nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), &nvv1beta1.ComputeDomain{})
+			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			g.Expect(cdList.Items[0].Name).NotTo(gomega.Equal(cd1.Name))
+			cd2 = cdList.Items[0]
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("creating the matching ResourceClaimTemplate for cd2 and verifying Ready and persistence")
+		rct2 := utiltesting.MakeResourceClaimTemplate(cd2.Name, ns.Name).
+			ComputeDomainUID(cd2.UID).
+			WorkloadTarget().
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct2)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
+			idx := slices.IndexFunc(gotWL.Status.AdmissionChecks, func(c kueue.AdmissionCheckState) bool {
+				return c.Name == acName
+			})
+			g.Expect(idx).NotTo(gomega.Equal(-1))
+			g.Expect(gotWL.Status.AdmissionChecks[idx].State).To(gomega.Equal(kueue.CheckStateReady))
+			g.Expect(gotWL.Status.AdmissionChecks[idx].PodSetUpdates).To(gomega.HaveLen(1))
+			g.Expect(gotWL.Status.AdmissionChecks[idx].PodSetUpdates[0].Labels).To(
+				gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, cd2.Name),
+			)
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			gotCD := &nvv1beta1.ComputeDomain{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd2), gotCD)).To(gomega.Succeed())
+			g.Expect(gotCD.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
+		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
+	})
 
 	ginkgo.It("drains active Pods on eviction before re-admitting with a fresh CD", func(ctx ginkgo.SpecContext) {
 		now := time.Now().UTC()
@@ -345,7 +369,7 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
 			evicted := utiltesting.FromWorkload(current).
 				EvictedAt(now).
-				SchedulingStatsEviction("Preempted", "", 1).
+				SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
 				Obj()
 			g.Expect(k8sClient.Status().Update(ctx, evicted)).To(gomega.Succeed())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
