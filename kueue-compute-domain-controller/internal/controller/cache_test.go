@@ -112,6 +112,12 @@ func TestStripWorkload(t *testing.T) {
 			Admission:       admission,
 			AdmissionChecks: checks,
 			RequeueState:    &kueue.RequeueState{Count: new(int32(3))},
+			ClusterName:     new("worker-1"),
+			SchedulingStats: &kueue.SchedulingStats{
+				Evictions: []kueue.WorkloadSchedulingStatsEviction{
+					{Reason: kueue.WorkloadEvictedByPreemption, Count: 1},
+				},
+			},
 		},
 	}
 
@@ -153,7 +159,13 @@ func TestStripWorkload(t *testing.T) {
 		Status: kueue.WorkloadStatus{
 			Conditions:      []metav1.Condition{cond},
 			Admission:       admission,
+			RequeueState:    &kueue.RequeueState{Count: new(int32(3))},
 			AdmissionChecks: checks,
+			SchedulingStats: &kueue.SchedulingStats{
+				Evictions: []kueue.WorkloadSchedulingStatsEviction{
+					{Reason: kueue.WorkloadEvictedByPreemption, Count: 1},
+				},
+			},
 		},
 	}
 

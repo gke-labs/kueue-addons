@@ -132,6 +132,59 @@ func (w *WorkloadWrapper) EvictedAt(t time.Time) *WorkloadWrapper {
 	return w
 }
 
+// EvictedFalseAt marks the Workload Evicted=False at t (as Kueue does on quota re-reservation).
+func (w *WorkloadWrapper) EvictedFalseAt(t time.Time) *WorkloadWrapper {
+	apimeta.SetStatusCondition(&w.Status.Conditions, metav1.Condition{
+		Type:               kueue.WorkloadEvicted,
+		Status:             metav1.ConditionFalse,
+		Reason:             "QuotaReserved",
+		Message:            "Previously evicted",
+		LastTransitionTime: metav1.NewTime(t),
+	})
+	return w
+}
+
+// SchedulingStatsEviction sets an eviction entry on status.schedulingStats.evictions.
+func (w *WorkloadWrapper) SchedulingStatsEviction(
+	reason string,
+	underlyingCause kueue.EvictionUnderlyingCause,
+	count int32,
+) *WorkloadWrapper {
+	if w.Status.SchedulingStats == nil {
+		w.Status.SchedulingStats = &kueue.SchedulingStats{}
+	}
+	for i := range w.Status.SchedulingStats.Evictions {
+		ev := &w.Status.SchedulingStats.Evictions[i]
+		if ev.Reason == reason && ev.UnderlyingCause == underlyingCause {
+			ev.Count = count
+			return w
+		}
+	}
+	w.Status.SchedulingStats.Evictions = append(
+		w.Status.SchedulingStats.Evictions,
+		kueue.WorkloadSchedulingStatsEviction{
+			Reason:          reason,
+			UnderlyingCause: underlyingCause,
+			Count:           count,
+		},
+	)
+	return w
+}
+
+// RequeueState sets status.requeueState with count and optional requeueAt.
+func (w *WorkloadWrapper) RequeueState(count int32, requeueAt *time.Time) *WorkloadWrapper {
+	var at *metav1.Time
+	if requeueAt != nil {
+		t := metav1.NewTime(*requeueAt)
+		at = &t
+	}
+	w.Status.RequeueState = &kueue.RequeueState{
+		Count:     new(count),
+		RequeueAt: at,
+	}
+	return w
+}
+
 // FinishedAt marks the Workload Finished=True at t.
 func (w *WorkloadWrapper) FinishedAt(t time.Time) *WorkloadWrapper {
 	apimeta.SetStatusCondition(&w.Status.Conditions, metav1.Condition{
@@ -237,6 +290,12 @@ func (w *AdmissionCheckStateWrapper) Message(msg string) *AdmissionCheckStateWra
 // LastTransitionTime sets the AdmissionCheckState lastTransitionTime.
 func (w *AdmissionCheckStateWrapper) LastTransitionTime(t time.Time) *AdmissionCheckStateWrapper {
 	w.AdmissionCheckState.LastTransitionTime = metav1.NewTime(t)
+	return w
+}
+
+// RetryCount sets the AdmissionCheckState retryCount.
+func (w *AdmissionCheckStateWrapper) RetryCount(count int32) *AdmissionCheckStateWrapper {
+	w.AdmissionCheckState.RetryCount = new(count)
 	return w
 }
 

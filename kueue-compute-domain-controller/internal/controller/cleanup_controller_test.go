@@ -61,14 +61,21 @@ const (
 func TestIsComputeDomainStale(t *testing.T) {
 	const (
 		currentWLRV = "10"
-		staleWLRV   = "9"
+		otherCheck  = kueue.AdmissionCheckReference("other-check")
 	)
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 	baseCD := utiltesting.MakeComputeDomain(testCleanupCDName, testCleanupNS)
+	pendingCheck := utiltesting.MakeAdmissionCheckState(testCleanupCheckName).LastTransitionTime(now)
 	baseWL := utiltesting.MakeWorkload("train", testCleanupNS).
 		ResourceVersion(currentWLRV).
-		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now)
+		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now).
+		AdmissionChecks(pendingCheck.Clone().Obj())
+	currentKey := ComputeActivationKey(baseWL.Clone().Obj(), new(pendingCheck.Clone().Obj()))
+	staleKey := ComputeActivationKey(
+		baseWL.Clone().SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).Obj(),
+		new(pendingCheck.Clone().Obj()),
+	)
 	readyCheckForCD := utiltesting.MakeAdmissionCheckState(testCleanupCheckName).
 		State(kueue.CheckStateReady).
 		PodSetUpdates(kueue.PodSetUpdate{
@@ -77,7 +84,6 @@ func TestIsComputeDomainStale(t *testing.T) {
 				constants.PodComputeDomainLabel: testCleanupCDName,
 			},
 		})
-	pendingCheck := utiltesting.MakeAdmissionCheckState(testCleanupCheckName)
 
 	testCases := map[string]struct {
 		cd    *nvv1beta1.ComputeDomain
@@ -86,13 +92,13 @@ func TestIsComputeDomainStale(t *testing.T) {
 		want  bool
 	}{
 		"active workload with Ready check naming CD is not stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd:    baseCD.Clone().Activated(staleKey).Obj(),
 			wl:    baseWL.Clone().Obj(),
 			check: new(readyCheckForCD.Clone().Obj()),
 			want:  false,
 		},
 		"active workload with Ready check naming CD in later PodSetUpdate is not stale": {
-			cd: baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd: baseCD.Clone().Activated(staleKey).Obj(),
 			wl: baseWL.Clone().Obj(),
 			check: new(utiltesting.MakeAdmissionCheckState(testCleanupCheckName).
 				State(kueue.CheckStateReady).
@@ -113,14 +119,44 @@ func TestIsComputeDomainStale(t *testing.T) {
 			check: new(pendingCheck.Clone().Obj()),
 			want:  false,
 		},
-		"Pending check with CD activated for current Workload RV is not stale": {
-			cd:    baseCD.Clone().Activated(currentWLRV).Obj(),
+		"Pending check with CD activated for current admission attempt is not stale": {
+			cd:    baseCD.Clone().Activated(currentKey).Obj(),
 			wl:    baseWL.Clone().Obj(),
 			check: new(pendingCheck.Clone().Obj()),
 			want:  false,
 		},
-		"Pending check with CD activated for different Workload RV is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+		"Pending check with CD activated remains non-stale across Workload RV bump, PodsReady, and other check updates": {
+			cd: baseCD.Clone().Activated(currentKey).Obj(),
+			wl: baseWL.Clone().
+				ResourceVersion("25").
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadPodsReady,
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.WorkloadPodsReady,
+					LastTransitionTime: metav1.NewTime(now.Add(time.Second)),
+				}).
+				AdmissionChecks(
+					pendingCheck.Clone().Obj(),
+					utiltesting.MakeAdmissionCheckState(otherCheck).State(kueue.CheckStateReady).Obj(),
+				).
+				Obj(),
+			check: new(pendingCheck.Clone().Obj()),
+			want:  false,
+		},
+		"Pending check with CD activated for prior admission attempt is stale": {
+			cd:    baseCD.Clone().Activated(staleKey).Obj(),
+			wl:    baseWL.Clone().Obj(),
+			check: new(pendingCheck.Clone().Obj()),
+			want:  true,
+		},
+		"Pending check with CD activated becomes stale on same-second eviction": {
+			cd:    baseCD.Clone().Activated(currentKey).Obj(),
+			wl:    baseWL.Clone().SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).Obj(),
+			check: new(pendingCheck.Clone().Obj()),
+			want:  true,
+		},
+		"Pending check treats legacy numeric RV annotation as stale": {
+			cd:    baseCD.Clone().Activated("100").Obj(),
 			wl:    baseWL.Clone().Obj(),
 			check: new(pendingCheck.Clone().Obj()),
 			want:  true,
@@ -144,31 +180,31 @@ func TestIsComputeDomainStale(t *testing.T) {
 			want:  true,
 		},
 		"deleting workload with Ready check naming CD is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd:    baseCD.Clone().Activated(staleKey).Obj(),
 			wl:    baseWL.Clone().DeletionTimestamp(now).Obj(),
 			check: new(readyCheckForCD.Clone().Obj()),
 			want:  true,
 		},
 		"finished workload with QuotaReserved and Ready check naming CD is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd:    baseCD.Clone().Activated(staleKey).Obj(),
 			wl:    baseWL.Clone().FinishedAt(now).Obj(),
 			check: new(readyCheckForCD.Clone().Obj()),
 			want:  true,
 		},
 		"evicted workload with QuotaReserved and Ready check naming CD is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd:    baseCD.Clone().Activated(staleKey).Obj(),
 			wl:    baseWL.Clone().EvictedAt(now).Obj(),
 			check: new(readyCheckForCD.Clone().Obj()),
 			want:  true,
 		},
 		"workload without QuotaReserved condition is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd:    baseCD.Clone().Activated(staleKey).Obj(),
 			wl:    baseWL.Clone().RemoveCondition(kueue.WorkloadQuotaReserved).Obj(),
 			check: new(readyCheckForCD.Clone().Obj()),
 			want:  true,
 		},
 		"workload with QuotaReserved=False is stale": {
-			cd: baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd: baseCD.Clone().Activated(staleKey).Obj(),
 			wl: baseWL.Clone().Condition(metav1.Condition{
 				Type:   kueue.WorkloadQuotaReserved,
 				Status: metav1.ConditionFalse,
@@ -184,7 +220,7 @@ func TestIsComputeDomainStale(t *testing.T) {
 			want:  true,
 		},
 		"Ready check naming a different CD is stale": {
-			cd: baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd: baseCD.Clone().Activated(staleKey).Obj(),
 			wl: baseWL.Clone().Obj(),
 			check: new(utiltesting.MakeAdmissionCheckState(testCleanupCheckName).
 				State(kueue.CheckStateReady).
@@ -197,19 +233,19 @@ func TestIsComputeDomainStale(t *testing.T) {
 			want: true,
 		},
 		"Ready check with empty PodSetUpdates is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+			cd:    baseCD.Clone().Activated(staleKey).Obj(),
 			wl:    baseWL.Clone().Obj(),
 			check: new(utiltesting.MakeAdmissionCheckState(testCleanupCheckName).State(kueue.CheckStateReady).Obj()),
 			want:  true,
 		},
-		"Retry check with activated CD is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+		"Retry check with activated CD for current key is stale": {
+			cd:    baseCD.Clone().Activated(currentKey).Obj(),
 			wl:    baseWL.Clone().Obj(),
 			check: new(pendingCheck.Clone().State(kueue.CheckStateRetry).Obj()),
 			want:  true,
 		},
-		"Rejected check with activated CD is stale": {
-			cd:    baseCD.Clone().Activated(staleWLRV).Obj(),
+		"Rejected check with activated CD for current key is stale": {
+			cd:    baseCD.Clone().Activated(currentKey).Obj(),
 			wl:    baseWL.Clone().Obj(),
 			check: new(pendingCheck.Clone().State(kueue.CheckStateRejected).Obj()),
 			want:  true,
@@ -410,16 +446,18 @@ func TestCleanupReconciler(t *testing.T) {
 			},
 		})
 
-	baseCD := utiltesting.MakeComputeDomain(testCleanupCDName, testCleanupNS).
-		UID(testCDUID).
-		ResourceVersion(testCDRV).
-		WorkloadUID(testWLUID).
-		Activated(testActivatedRV)
+	pendingCheck := utiltesting.MakeAdmissionCheckState(testCleanupCheckName).Obj()
 	baseWL := utiltesting.MakeWorkload(testWLName, testCleanupNS).
 		UID(testWLUID).
 		ResourceVersion(testActivatedRV).
 		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now).
 		AdmissionChecks(readyCheckForCD.Clone().Obj())
+	currentPendingKey := ComputeActivationKey(baseWL.Clone().AdmissionChecks(pendingCheck).Obj(), &pendingCheck)
+	baseCD := utiltesting.MakeComputeDomain(testCleanupCDName, testCleanupNS).
+		UID(testCDUID).
+		ResourceVersion(testCDRV).
+		WorkloadUID(testWLUID).
+		Activated(currentPendingKey)
 
 	runningPod := utiltesting.MakePod(testCleanupPodName, testCleanupNS).
 		Label(constants.PodComputeDomainLabel, testCleanupCDName).
@@ -540,23 +578,28 @@ func TestCleanupReconciler(t *testing.T) {
 			wantEvents:   []string{wantDeletedEvent},
 			wantCounters: computeDomainCounters{DeletedSuccess: 1},
 		},
-		"Pending check with ComputeDomain activated for current Workload resourceVersion is kept": {
+		"Pending check with ComputeDomain activated for current admission attempt is kept across benign updates": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
-				baseWL.Clone().AdmissionChecks(
-					utiltesting.MakeAdmissionCheckState(testCleanupCheckName).Obj(),
-				).Obj(),
+				otherAC.Clone().Obj(),
+				baseWL.Clone().
+					ResourceVersion("11").
+					AdmissionChecks(
+						pendingCheck,
+						utiltesting.MakeAdmissionCheckState(testOtherCheck).State(kueue.CheckStateReady).Obj(),
+					).
+					Obj(),
 				baseCD.Clone().Obj(),
 			},
 			timeout:        teardownTimeout,
 			wantPatchCalls: 0,
 		},
-		"Pending check with ComputeDomain activated for older Workload resourceVersion deletes ComputeDomain": {
+		"Pending check with ComputeDomain activated for prior admission attempt deletes ComputeDomain": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
 				baseWL.Clone().
-					ResourceVersion("11").
-					AdmissionChecks(utiltesting.MakeAdmissionCheckState(testCleanupCheckName).Obj()).
+					SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
+					AdmissionChecks(pendingCheck).
 					Obj(),
 				baseCD.Clone().Obj(),
 			},
@@ -582,7 +625,7 @@ func TestCleanupReconciler(t *testing.T) {
 			wantPatchCalls: 1,
 			wantPatchHasRV: true,
 			wantAnnotations: map[string]string{
-				constants.ActivatedAnnotation: testActivatedRV,
+				constants.ActivatedAnnotation: currentPendingKey,
 				"example.io/keep":             "yes",
 			},
 		},
@@ -1392,6 +1435,32 @@ func TestWorkloadCleanupPredicate(t *testing.T) {
 			objOld:    baseWL.Clone().Obj(),
 			objNew:    baseWL.Clone().RemoveCondition(kueue.WorkloadQuotaReserved).Obj(),
 			want:      true,
+		},
+		"SchedulingStats.Evictions increment triggers cleanup": {
+			eventKind: predicateEventUpdate,
+			objOld:    baseWL.Clone().Obj(),
+			objNew:    baseWL.Clone().SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).Obj(),
+			want:      true,
+		},
+		"QuotaReserved LastTransitionTime change triggers cleanup": {
+			eventKind: predicateEventUpdate,
+			objOld:    baseWL.Clone().Obj(),
+			objNew: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), now.Add(time.Second)).
+				Obj(),
+			want: true,
+		},
+		"PodsReady condition update is ignored": {
+			eventKind: predicateEventUpdate,
+			objOld:    baseWL.Clone().Obj(),
+			objNew: baseWL.Clone().Condition(metav1.Condition{
+				Type:               kueue.WorkloadPodsReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             "PodsReady",
+				LastTransitionTime: metav1.NewTime(now),
+			}).Obj(),
+			want: false,
 		},
 		"AdmissionChecks change triggers cleanup": {
 			eventKind: predicateEventUpdate,

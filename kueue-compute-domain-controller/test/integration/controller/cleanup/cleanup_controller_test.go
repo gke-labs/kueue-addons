@@ -462,7 +462,10 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			).
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
-		activatedRV := wlUpdate.ResourceVersion
+		priorCurrentKey := controller.ComputeActivationKey(
+			utiltesting.FromWorkload(wlUpdate).SchedulingStatsEviction("Preempted", "", 1).Obj(),
+			&wlUpdate.Status.AdmissionChecks[0],
+		)
 
 		ginkgo.By("waiting for the manager cache to observe the Workload status")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -475,7 +478,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		ginkgo.By("creating cd-current and cd-old and verifying cd-old is deleted while cd-current is kept")
 		currentCD := utiltesting.MakeComputeDomain(currentCDName, ns.Name).
 			WorkloadUID(wl.UID).
-			Activated(activatedRV).
+			Activated(priorCurrentKey).
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, currentCD)).To(gomega.Succeed())
 
@@ -494,7 +497,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(currentCD), &nvv1beta1.ComputeDomain{})).To(gomega.Succeed())
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("resetting the AdmissionCheck to Pending (advancing Workload RV) and verifying cd-current is deleted")
+		ginkgo.By("resetting the AdmissionCheck to Pending and verifying cd-current is deleted")
 		gomega.Eventually(func(g gomega.Gomega) {
 			current := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
@@ -502,7 +505,8 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 				AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
 				Obj()
 			g.Expect(k8sClient.Status().Update(ctx, pending)).To(gomega.Succeed())
-			g.Expect(pending.ResourceVersion).NotTo(gomega.Equal(activatedRV))
+			gotKey := controller.ComputeActivationKey(pending, &pending.Status.AdmissionChecks[0])
+			g.Expect(gotKey).NotTo(gomega.Equal(priorCurrentKey))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -801,7 +805,10 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			AdmissionChecks(readyCheck.Clone().Obj()).
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wlUpdate)).To(gomega.Succeed())
-		activatedRV := wlUpdate.ResourceVersion
+		priorActivationKey := controller.ComputeActivationKey(
+			utiltesting.FromWorkload(wlUpdate).SchedulingStatsEviction("Preempted", "", 1).Obj(),
+			&wlUpdate.Status.AdmissionChecks[0],
+		)
 
 		pod := utiltesting.MakePod("worker-recover", ns.Name).
 			Label(constants.PodComputeDomainLabel, cdName).
@@ -827,7 +834,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 		ginkgo.By("creating the activated ComputeDomain and moving the AdmissionCheck to Pending")
 		cd := utiltesting.MakeComputeDomain(cdName, ns.Name).
 			WorkloadUID(wl.UID).
-			Activated(activatedRV).
+			Activated(priorActivationKey).
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, cd)).To(gomega.Succeed())
 
@@ -838,7 +845,8 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 				AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
 				Obj()
 			g.Expect(k8sClient.Status().Update(ctx, pending)).To(gomega.Succeed())
-			g.Expect(pending.ResourceVersion).NotTo(gomega.Equal(activatedRV))
+			gotKey := controller.ComputeActivationKey(pending, &pending.Status.AdmissionChecks[0])
+			g.Expect(gotKey).NotTo(gomega.Equal(priorActivationKey))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("waiting for teardown-started-at and restoring the AdmissionCheck to Ready before timeout")
@@ -863,7 +871,7 @@ var _ = ginkgo.Describe("CleanupReconciler", func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cd), got)).To(gomega.Succeed())
 			g.Expect(got.Annotations).NotTo(gomega.HaveKey(constants.TeardownStartedAtAnnotation))
 			g.Expect(got.Annotations).To(
-				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, activatedRV),
+				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, priorActivationKey),
 			)
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 

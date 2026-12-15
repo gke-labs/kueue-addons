@@ -35,10 +35,10 @@ const (
 	// WorkloadUIDLabel is set on each managed ComputeDomain to the UID of its owner Workload.
 	WorkloadUIDLabel = keyPrefix + "/workload-uid"
 
-	// ActivatedAnnotation is set on a ComputeDomain to the Workload's ResourceVersion
-	// once its ResourceClaimTemplate exists and before the AdmissionCheck is marked Ready.
-	// A non-empty value different from the current Workload ResourceVersion marks the
-	// ComputeDomain as stale from a prior admission attempt or conflicted activation.
+	// ActivatedAnnotation is set on a ComputeDomain to the Workload's admission-attempt
+	// activation key once its ResourceClaimTemplate exists and before the AdmissionCheck
+	// is marked Ready. A non-empty value different from the current activation key marks
+	// the ComputeDomain as stale from a prior admission attempt.
 	ActivatedAnnotation = keyPrefix + "/activated"
 
 	// TeardownStartedAtAnnotation records the start time of the teardown wait on a stale ComputeDomain.

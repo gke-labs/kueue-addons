@@ -442,10 +442,16 @@ func isComputeDomainStale(cd *nvv1beta1.ComputeDomain, wl *kueue.Workload, check
 		return !isReadyCheckForComputeDomain(check, cd.Name)
 	}
 
-	// The AdmissionCheck is not Ready. An activated cd is stale unless it was
-	// activated for the current Workload resourceVersion, while the Ready update
+	// Only Pending can have an activation in progress. For any other non-Ready state
+	// (such as Retry or Rejected), any activated cd is stale.
+	if check.State != kueue.CheckStatePending {
+		return cd.Annotations[constants.ActivatedAnnotation] != ""
+	}
+
+	// The AdmissionCheck is Pending. An activated cd is stale unless it was
+	// activated for the current admission attempt, while the Ready update
 	// is in progress.
-	return isStaleActivatedComputeDomain(cd, wl.ResourceVersion)
+	return isStaleActivatedComputeDomain(cd, ComputeActivationKey(wl, check))
 }
 
 // isPodActive reports whether pod is active for ComputeDomain teardown.
@@ -554,6 +560,9 @@ func workloadCleanupPredicate() predicate.TypedPredicate[*kueue.Workload] {
 			}
 			if apimeta.IsStatusConditionTrue(e.ObjectOld.Status.Conditions, kueue.WorkloadQuotaReserved) !=
 				apimeta.IsStatusConditionTrue(e.ObjectNew.Status.Conditions, kueue.WorkloadQuotaReserved) {
+				return true
+			}
+			if computeWorkloadReservationKey(e.ObjectOld) != computeWorkloadReservationKey(e.ObjectNew) {
 				return true
 			}
 			return !apiequality.Semantic.DeepEqual(e.ObjectOld.Status.AdmissionChecks, e.ObjectNew.Status.AdmissionChecks)

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -33,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	nvv1beta1 "sigs.k8s.io/dra-driver-nvidia-gpu/api/nvidia.com/resource/v1beta1"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
@@ -484,6 +487,195 @@ func TestComputeDomainAge(t *testing.T) {
 			got := computeDomainAge(tc.cd, now)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("unexpected computeDomainAge() duration (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestComputeActivationKey(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	nowSubSec := now.Add(500 * time.Millisecond)
+	later := now.Add(time.Second)
+	checkName := kueue.AdmissionCheckReference("compute-domain")
+	otherCheckName := kueue.AdmissionCheckReference("other-check")
+
+	baseCheck := utiltesting.MakeAdmissionCheckState(checkName).
+		LastTransitionTime(now).
+		Obj()
+	baseWL := utiltesting.MakeWorkload("wl-activation", "default").
+		ResourceVersion("100").
+		ReserveQuotaAt(utiltesting.MakeAdmission("cq-a").Obj(), now).
+		AdmissionChecks(baseCheck).
+		Obj()
+
+	withLabels := utiltesting.FromWorkload(baseWL).Obj()
+	withLabels.Labels = map[string]string{"app": "gpu-job"}
+	withLabels.Annotations = map[string]string{"note": "updated"}
+
+	wlRequeueNow := utiltesting.FromWorkload(baseWL).RequeueState(2, &now).Obj()
+	wlRequeueLater := utiltesting.FromWorkload(baseWL).RequeueState(2, &later).Obj()
+
+	testCases := map[string]struct {
+		wlA      *kueue.Workload
+		checkA   *kueue.AdmissionCheckState
+		wlB      *kueue.Workload
+		checkB   *kueue.AdmissionCheckState
+		wantSame bool
+	}{
+		"unchanged on ResourceVersion bump": {
+			wlA:      baseWL,
+			checkA:   &baseCheck,
+			wlB:      utiltesting.FromWorkload(baseWL).ResourceVersion("101").Obj(),
+			checkB:   &baseCheck,
+			wantSame: true,
+		},
+		"unchanged on label and annotation edits": {
+			wlA:      baseWL,
+			checkA:   &baseCheck,
+			wlB:      withLabels,
+			checkB:   &baseCheck,
+			wantSame: true,
+		},
+		"unchanged on PodsReady condition update": {
+			wlA:    baseWL,
+			checkA: &baseCheck,
+			wlB: utiltesting.FromWorkload(baseWL).Condition(metav1.Condition{
+				Type:               kueue.WorkloadPodsReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.WorkloadPodsReady,
+				LastTransitionTime: metav1.NewTime(later),
+			}).Obj(),
+			checkB:   &baseCheck,
+			wantSame: true,
+		},
+		"unchanged when another AdmissionCheck is added or updated": {
+			wlA:    baseWL,
+			checkA: &baseCheck,
+			wlB: utiltesting.FromWorkload(baseWL).AdmissionChecks(
+				baseCheck,
+				utiltesting.MakeAdmissionCheckState(otherCheckName).
+					State(kueue.CheckStateReady).
+					LastTransitionTime(later).
+					Obj(),
+			).Obj(),
+			checkB:   &baseCheck,
+			wantSame: true,
+		},
+		"unchanged when only check Message changes": {
+			wlA:    baseWL,
+			checkA: &baseCheck,
+			wlB:    baseWL,
+			checkB: new(utiltesting.MakeAdmissionCheckState(checkName).
+				LastTransitionTime(now).
+				Message("waiting").
+				Obj()),
+			wantSame: true,
+		},
+		"unchanged when RequeueState.RequeueAt changes with same Count": {
+			wlA:      wlRequeueNow,
+			checkA:   &baseCheck,
+			wlB:      wlRequeueLater,
+			checkB:   &baseCheck,
+			wantSame: true,
+		},
+		"unchanged when QuotaReserved timestamp differs only in nanoseconds": {
+			wlA:    baseWL,
+			checkA: &baseCheck,
+			wlB: utiltesting.FromWorkload(baseWL).
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq-a").Obj(), nowSubSec).
+				Obj(),
+			checkB:   &baseCheck,
+			wantSame: true,
+		},
+		"changed when SchedulingStats.Evictions total increases with identical timestamps": {
+			wlA:      baseWL,
+			checkA:   &baseCheck,
+			wlB:      utiltesting.FromWorkload(baseWL).SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).Obj(),
+			checkB:   &baseCheck,
+			wantSame: false,
+		},
+		"changed when RequeueState.Count increases": {
+			wlA:      wlRequeueNow,
+			checkA:   &baseCheck,
+			wlB:      utiltesting.FromWorkload(baseWL).RequeueState(3, &now).Obj(),
+			checkB:   &baseCheck,
+			wantSame: false,
+		},
+		"changed when QuotaReserved.LastTransitionTime changes": {
+			wlA:    baseWL,
+			checkA: &baseCheck,
+			wlB: utiltesting.FromWorkload(baseWL).
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq-a").Obj(), later).
+				Obj(),
+			checkB:   &baseCheck,
+			wantSame: false,
+		},
+		"changed when Evicted condition transitions from absent to False at identical timestamp": {
+			wlA:      baseWL,
+			checkA:   &baseCheck,
+			wlB:      utiltesting.FromWorkload(baseWL).EvictedFalseAt(now).Obj(),
+			checkB:   &baseCheck,
+			wantSame: false,
+		},
+		"changed when Evicted.LastTransitionTime changes": {
+			wlA:      utiltesting.FromWorkload(baseWL).EvictedFalseAt(now).Obj(),
+			checkA:   &baseCheck,
+			wlB:      utiltesting.FromWorkload(baseWL).EvictedFalseAt(later).Obj(),
+			checkB:   &baseCheck,
+			wantSame: false,
+		},
+		"changed when check.Name changes": {
+			wlA:      baseWL,
+			checkA:   &baseCheck,
+			wlB:      baseWL,
+			checkB:   new(utiltesting.MakeAdmissionCheckState(otherCheckName).LastTransitionTime(now).Obj()),
+			wantSame: false,
+		},
+		"changed when check.LastTransitionTime changes": {
+			wlA:      baseWL,
+			checkA:   &baseCheck,
+			wlB:      baseWL,
+			checkB:   new(utiltesting.MakeAdmissionCheckState(checkName).LastTransitionTime(later).Obj()),
+			wantSame: false,
+		},
+		"changed when check.RetryCount increases": {
+			wlA:      baseWL,
+			checkA:   &baseCheck,
+			wlB:      baseWL,
+			checkB:   new(utiltesting.MakeAdmissionCheckState(checkName).LastTransitionTime(now).RetryCount(1).Obj()),
+			wantSame: false,
+		},
+		"changed when Admission.ClusterQueue changes": {
+			wlA:    baseWL,
+			checkA: &baseCheck,
+			wlB: utiltesting.FromWorkload(baseWL).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq-b").Obj(), now).
+				Obj(),
+			checkB:   &baseCheck,
+			wantSame: false,
+		},
+	}
+
+	baseKey := ComputeActivationKey(baseWL, &baseCheck)
+	if !strings.HasPrefix(baseKey, "v1:") {
+		t.Fatalf("ComputeActivationKey() = %q, want prefix %q", baseKey, "v1:")
+	}
+	if baseKey == baseWL.ResourceVersion {
+		t.Fatalf("ComputeActivationKey() = %q, must differ from raw ResourceVersion", baseKey)
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			keyA := ComputeActivationKey(tc.wlA, tc.checkA)
+			keyB := ComputeActivationKey(tc.wlB, tc.checkB)
+			if !strings.HasPrefix(keyA, "v1:") || !strings.HasPrefix(keyB, "v1:") {
+				t.Fatalf("keys must carry v1 prefix: keyA=%q keyB=%q", keyA, keyB)
+			}
+			gotSame := keyA == keyB
+			if gotSame != tc.wantSame {
+				t.Errorf("ComputeActivationKey() equality = %v, want %v (keyA=%q keyB=%q)", gotSame, tc.wantSame, keyA, keyB)
 			}
 		})
 	}

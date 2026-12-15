@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
@@ -223,12 +224,16 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
 
-		ginkgo.By("verifying ComputeDomain is activated with Workload RV and AdmissionCheck becomes Ready")
+		ginkgo.By("verifying ComputeDomain is activated with admission-attempt key and check becomes Ready")
+		wantActivationKey := controller.ComputeActivationKey(
+			wlBeforeActivation,
+			&wlBeforeActivation.Status.AdmissionChecks[0],
+		)
 		gomega.Eventually(func(g gomega.Gomega) {
 			gotCD := &nvv1beta1.ComputeDomain{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)).To(gomega.Succeed())
 			g.Expect(gotCD.Annotations).To(
-				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, wlBeforeActivation.ResourceVersion),
+				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, wantActivationKey),
 			)
 
 			gotWL := &kueue.Workload{}
@@ -629,7 +634,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("resumes Ready when ComputeDomain is activated for current Workload RV", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("resumes Ready when ComputeDomain is activated for current admission attempt", func(ctx ginkgo.SpecContext) {
 		wl := utiltesting.MakeWorkload("resume-activated-wl", ns.Name).
 			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
 			Obj()
@@ -644,17 +649,18 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
 
 		// Create a pre-activated CD and matching RCT while the Workload is still Evicted so
-		// the controller neither creates another CD nor activates this one itself. Then clear
-		// Evicted and update the CD's activated RV inside Eventually so any concurrent
-		// Workload status write by the controller is handled without flaking.
+		// the controller neither creates another CD nor activates this one itself. Stamp the
+		// activation key matching the post-clear status so bumping Workload ResourceVersion
+		// does not invalidate resume.
 		wlNoQuota := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wlNoQuota)).To(gomega.Succeed())
 		wlReadyToResume := utiltesting.FromWorkload(wlNoQuota).
 			RemoveCondition(kueue.WorkloadEvicted).
 			Obj()
+		resumeKey := controller.ComputeActivationKey(wlReadyToResume, &wlReadyToResume.Status.AdmissionChecks[0])
 		resumedCD := utiltesting.MakeComputeDomain("resume-activated-cd", ns.Name).
 			OwnerWorkload(wlNoQuota).
-			Activated("placeholder-rv").
+			Activated(resumeKey).
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, resumedCD)).To(gomega.Succeed())
 
@@ -666,19 +672,21 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 
 		gomega.Expect(k8sClient.Status().Update(ctx, wlReadyToResume)).To(gomega.Succeed())
 
+		// Bump Workload ResourceVersion with an unrelated annotation to prove resume does not
+		// depend on Workload ResourceVersion.
+		patchedWL := &kueue.Workload{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), patchedWL)).To(gomega.Succeed())
+		patch := client.MergeFrom(patchedWL.DeepCopy())
+		if patchedWL.Annotations == nil {
+			patchedWL.Annotations = make(map[string]string, 1)
+		}
+		patchedWL.Annotations["test.kueue-addons.gke.io/rv-bump"] = "1"
+		gomega.Expect(k8sClient.Patch(ctx, patchedWL, patch)).To(gomega.Succeed())
+
 		gomega.Eventually(func(g gomega.Gomega) {
 			gotWL := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
 			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
-			if gotWL.Status.AdmissionChecks[0].State != kueue.CheckStateReady {
-				gotCD := &nvv1beta1.ComputeDomain{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(resumedCD), gotCD)).To(gomega.Succeed())
-				if gotCD.Annotations[constants.ActivatedAnnotation] != gotWL.ResourceVersion {
-					cdPatchBase := gotCD.DeepCopy()
-					gotCD.Annotations[constants.ActivatedAnnotation] = gotWL.ResourceVersion
-					g.Expect(k8sClient.Patch(ctx, gotCD, client.MergeFrom(cdPatchBase))).To(gomega.Succeed())
-				}
-			}
 			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
 			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates).To(gomega.HaveLen(1))
 			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates[0].Labels).To(

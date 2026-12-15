@@ -85,7 +85,7 @@ func CacheOptions(cleanupResyncPeriod time.Duration) (cache.Options, error) {
 
 // stripWorkload removes Workload fields that neither reconciler reads before cache storage.
 // It keeps minimal metadata, PodSet names/counts with container resource requirements,
-// and status Conditions, Admission, and AdmissionChecks.
+// and status Conditions, Admission, RequeueState, AdmissionChecks, and SchedulingStats.
 func stripWorkload(obj any) (any, error) {
 	wl, ok := obj.(*kueue.Workload)
 	if !ok {
@@ -114,7 +114,9 @@ func stripWorkload(obj any) (any, error) {
 	wl.Status = kueue.WorkloadStatus{
 		Conditions:      wl.Status.Conditions,
 		Admission:       wl.Status.Admission,
+		RequeueState:    wl.Status.RequeueState,
 		AdmissionChecks: wl.Status.AdmissionChecks,
+		SchedulingStats: wl.Status.SchedulingStats,
 	}
 	wl.Labels = nil
 	wl.Annotations = nil
