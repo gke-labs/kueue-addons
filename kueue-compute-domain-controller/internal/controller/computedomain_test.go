@@ -268,6 +268,7 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 		wantErr        error
 		wantRemaining  []string
 		wantDeletedUID []types.UID
+		wantDeletedRV  []string
 		wantEvents     []string
 		wantCounters   computeDomainCounters
 	}{
@@ -357,6 +358,48 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 			wantRemaining:  []string{cdName1},
 			wantDeletedUID: []types.UID{uid1},
 		},
+		"sets ResourceVersion precondition for ComputeDomain without finalizers": {
+			objects: []client.Object{
+				active1.Clone().ResourceVersion("10").Obj(),
+			},
+			targets: []*nvv1beta1.ComputeDomain{
+				active1.Clone().ResourceVersion("10").Obj(),
+			},
+			wantDeletedUID: []types.UID{uid1},
+			wantDeletedRV:  []string{"10"},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + cdName1,
+			},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
+		},
+		"omits ResourceVersion precondition for ComputeDomain with finalizers": {
+			objects: []client.Object{
+				active1.Clone().ResourceVersion("10").Finalizers("test/finalizer").Obj(),
+			},
+			targets: []*nvv1beta1.ComputeDomain{
+				active1.Clone().ResourceVersion("10").Finalizers("test/finalizer").Obj(),
+			},
+			wantRemaining:  []string{cdName1},
+			wantDeletedUID: []types.UID{uid1},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + cdName1,
+			},
+			wantCounters: computeDomainCounters{DeletedSuccess: 1},
+		},
+		"returns ResourceVersion precondition conflict without counting or emitting an Event when a finalizer was added after the read": {
+			objects: []client.Object{
+				active1.Clone().ResourceVersion("11").Finalizers("test/finalizer").Obj(),
+			},
+			targets: []*nvv1beta1.ComputeDomain{
+				active1.Clone().ResourceVersion("10").Obj(),
+			},
+			// Non-conflict errors increment DeletedError and emit a Warning Event, so empty
+			// wantCounters and wantEvents verify the fake apiserver returned a Conflict error.
+			wantErr:        cmpopts.AnyError,
+			wantRemaining:  []string{cdName1},
+			wantDeletedUID: []types.UID{uid1},
+			wantDeletedRV:  []string{"10"},
+		},
 	}
 
 	for name, tc := range testCases {
@@ -366,7 +409,10 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 				t.Fatalf("failed to add nvv1beta1 scheme: %v", err)
 			}
 
-			var gotDeletedUIDs []types.UID
+			var (
+				gotDeletedUIDs []types.UID
+				gotDeletedRVs  []string
+			)
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(tc.objects...).
@@ -379,8 +425,13 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 					) error {
 						var deleteOpts client.DeleteOptions
 						deleteOpts.ApplyOptions(opts)
-						if deleteOpts.Preconditions != nil && deleteOpts.Preconditions.UID != nil {
-							gotDeletedUIDs = append(gotDeletedUIDs, *deleteOpts.Preconditions.UID)
+						if deleteOpts.Preconditions != nil {
+							if deleteOpts.Preconditions.UID != nil {
+								gotDeletedUIDs = append(gotDeletedUIDs, *deleteOpts.Preconditions.UID)
+							}
+							if deleteOpts.Preconditions.ResourceVersion != nil {
+								gotDeletedRVs = append(gotDeletedRVs, *deleteOpts.Preconditions.ResourceVersion)
+							}
 						}
 						if tc.deleteErr != nil {
 							return tc.deleteErr
@@ -435,6 +486,9 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantDeletedUID, gotDeletedUIDs, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("unexpected deleted ComputeDomain UID preconditions (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantDeletedRV, gotDeletedRVs, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected deleted ComputeDomain ResourceVersion preconditions (-want,+got):\n%s", diff)
 			}
 
 			gotList := &nvv1beta1.ComputeDomainList{}
