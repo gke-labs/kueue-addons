@@ -27,8 +27,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -38,6 +40,8 @@ import (
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
+
+var testCDGroupResource = schema.GroupResource{Group: nvv1beta1.GroupName, Resource: "computedomains"}
 
 // computeDomainCounters holds the values of the ComputeDomain lifecycle counters,
 // for the leader replica role, that a test case expects after the call under test.
@@ -246,7 +250,7 @@ func TestDeleteActiveComputeDomains(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 10, 0, 0, time.UTC)
 	errDeleteFailed := errors.New("delete failed")
 	errUIDConflict := apierrors.NewConflict(
-		nvv1beta1.Resource("computedomains"),
+		testCDGroupResource,
 		cdName1,
 		errors.New("UID precondition failed"),
 	)
@@ -484,6 +488,84 @@ func TestComputeDomainAge(t *testing.T) {
 			got := computeDomainAge(tc.cd, now)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("unexpected computeDomainAge() duration (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestConflictTracker(t *testing.T) {
+	keyA := types.NamespacedName{Namespace: "default", Name: "obj-a"}
+	keyB := types.NamespacedName{Namespace: "default", Name: "obj-b"}
+	errConflict := apierrors.NewConflict(
+		testCDGroupResource,
+		keyA.Name,
+		errors.New("resourceVersion mismatch"),
+	)
+
+	type step struct {
+		key        types.NamespacedName
+		isReset    bool
+		wantResult ctrl.Result
+		wantErr    error
+	}
+
+	testCases := map[string]struct {
+		maxRetries int
+		steps      []step
+		wantCounts map[types.NamespacedName]int
+	}{
+		"fast requeues up to maxRetries then returns error and clears entry": {
+			maxRetries: 2,
+			steps: []step{
+				{key: keyA, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+				{key: keyA, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+				{key: keyA, wantErr: errConflict},
+				// After clearing on overflow, a new conflict cycle starts fresh.
+				{key: keyA, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+			},
+			wantCounts: map[types.NamespacedName]int{keyA: 1},
+		},
+		"reset after a clean reconcile clears tracked count and prevents overflow": {
+			maxRetries: 2,
+			steps: []step{
+				{key: keyA, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+				{key: keyA, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+				{key: keyA, isReset: true},
+				{key: keyA, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+				{key: keyA, isReset: true},
+			},
+			wantCounts: map[types.NamespacedName]int{},
+		},
+		"tracks consecutive conflicts independently per key": {
+			maxRetries: 1,
+			steps: []step{
+				{key: keyA, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+				{key: keyB, wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay}},
+				{key: keyA, wantErr: errConflict},
+				{key: keyB, isReset: true},
+			},
+			wantCounts: map[types.NamespacedName]int{},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			tracker := newConflictTracker(tc.maxRetries)
+			for i, s := range tc.steps {
+				if s.isReset {
+					tracker.reset(s.key)
+					continue
+				}
+				gotResult, gotErr := tracker.handle(t.Context(), s.key, errConflict, "conflict")
+				if diff := cmp.Diff(s.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+					t.Fatalf("step %d: unexpected error (-want,+got):\n%s", i, diff)
+				}
+				if diff := cmp.Diff(s.wantResult, gotResult); diff != "" {
+					t.Errorf("step %d: unexpected result (-want,+got):\n%s", i, diff)
+				}
+			}
+			if diff := cmp.Diff(tc.wantCounts, tracker.counts); diff != "" {
+				t.Errorf("unexpected remaining conflict counts (-want,+got):\n%s", diff)
 			}
 		})
 	}

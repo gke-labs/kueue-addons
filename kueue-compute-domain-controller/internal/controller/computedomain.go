@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -44,6 +45,15 @@ const (
 	maxComputeDomainNameLen = 63
 	computeDomainSuffixLen  = 5
 
+	// conflictRequeueDelay is the delay before retrying a reconcile after an
+	// optimistic-lock or precondition 409 Conflict. It gives the informer cache
+	// time to observe the concurrent write instead of spinning in tight error retries.
+	conflictRequeueDelay = 100 * time.Millisecond
+
+	// maxFastConflictRetries bounds consecutive fast requeues for a single reconcile key
+	// after 409 Conflict before falling back to controller-runtime error backoff and metrics.
+	maxFastConflictRetries = 5
+
 	eventReasonComputeDomainDeleted      = "ComputeDomainDeleted"
 	eventReasonComputeDomainDeleteFailed = "ComputeDomainDeleteFailed"
 )
@@ -51,6 +61,66 @@ const (
 type ownedAdmissionCheck struct {
 	state                 kueue.AdmissionCheckState
 	parametersUnsupported bool
+}
+
+// conflictTracker bounds consecutive fast requeues after 409 Conflict per reconcile key.
+// Once a key exceeds maxRetries consecutive conflicts, handle deletes the entry and
+// returns the wrapped error so controller-runtime engages exponential backoff, ERROR
+// logging, and reconcile error metrics.
+type conflictTracker struct {
+	mu         sync.Mutex
+	maxRetries int
+	counts     map[types.NamespacedName]int
+}
+
+func newConflictTracker(maxRetries int) *conflictTracker {
+	return &conflictTracker{
+		maxRetries: maxRetries,
+		counts:     make(map[types.NamespacedName]int),
+	}
+}
+
+func (t *conflictTracker) count(key types.NamespacedName) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.counts[key]
+}
+
+func (t *conflictTracker) reset(key types.NamespacedName) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.counts, key)
+}
+
+// handle records a 409 Conflict for key. While consecutive conflicts stay within
+// maxRetries, it logs msg at V(4) (when non-empty) and returns a fast requeue.
+// Once retries exceed maxRetries, it deletes key from the map and returns err.
+func (t *conflictTracker) handle(
+	ctx context.Context,
+	key types.NamespacedName,
+	err error,
+	msg string,
+	keysAndValues ...any,
+) (ctrl.Result, error) {
+	t.mu.Lock()
+	if t.counts == nil {
+		t.counts = make(map[types.NamespacedName]int)
+	}
+	attempt := t.counts[key] + 1
+	if attempt > t.maxRetries {
+		delete(t.counts, key)
+		t.mu.Unlock()
+		return ctrl.Result{}, err
+	}
+	t.counts[key] = attempt
+	t.mu.Unlock()
+	if msg != "" {
+		kvs := make([]any, 0, len(keysAndValues)+2)
+		kvs = append(kvs, keysAndValues...)
+		kvs = append(kvs, "attempt", attempt)
+		ctrl.LoggerFrom(ctx).V(4).Info(msg, kvs...)
+	}
+	return ctrl.Result{RequeueAfter: conflictRequeueDelay}, nil
 }
 
 // resolveOwnedChecks returns the AdmissionCheckState entries on wl whose AdmissionCheck
@@ -192,7 +262,7 @@ func recordComputeDomainDeleteFailed(
 }
 
 // deleteActiveComputeDomains deletes each ComputeDomain in cds that has no deletion timestamp.
-// It logs each confirmed deletion at V(3) with reason.
+// It logs each confirmed deletion with reason.
 // It emits an Event on wl for each confirmed and each failed deletion.
 func deleteActiveComputeDomains(
 	ctx context.Context,
@@ -210,7 +280,11 @@ func deleteActiveComputeDomains(
 		}
 		deleted, err := deleteComputeDomain(ctx, c, cd, tracker)
 		if err != nil {
-			recordComputeDomainDeleteFailed(recorder, wl, cd, err)
+			if apierrors.IsConflict(err) {
+				log.V(4).Info("Conflict deleting ComputeDomain", "computeDomain", cd.Name, "reason", reason)
+			} else {
+				recordComputeDomainDeleteFailed(recorder, wl, cd, err)
+			}
 			return fmt.Errorf("deleting %s ComputeDomain %q: %w", reason, cd.Name, err)
 		}
 		if deleted {

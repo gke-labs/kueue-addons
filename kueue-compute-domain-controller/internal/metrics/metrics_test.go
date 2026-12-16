@@ -298,10 +298,10 @@ func TestRegister(t *testing.T) {
 # HELP computedomain_controller_computedomains_created_total The total number of attempts to create a ComputeDomain.\nThe label 'result' can have the following values:\n- 'success' means that the ComputeDomain was created.\n- 'error' means that the attempt failed.
 # TYPE computedomain_controller_computedomains_created_total counter
 computedomain_controller_computedomains_created_total{replica_role="leader",result="success"} 1
-# HELP computedomain_controller_computedomains_deleted_total The total number of attempts to delete a ComputeDomain.\nThe label 'result' can have the following values:\n- 'success' means that the delete request was accepted.\n- 'error' means that the delete request failed.
+# HELP computedomain_controller_computedomains_deleted_total The total number of controller-initiated attempts to delete a ComputeDomain (including orphan cleanups, excluding OwnerReference garbage collection cascades, NotFound, and failed preconditions).\nThe label 'result' can have the following values:\n- 'success' means that the delete request was accepted.\n- 'error' means that the delete request failed.
 # TYPE computedomain_controller_computedomains_deleted_total counter
 computedomain_controller_computedomains_deleted_total{replica_role="leader",result="error"} 1
-# HELP computedomain_controller_orphans_cleaned_total The total number of orphaned resources removed by the controller, per 'type'.\nThe label 'type' can have the following values:\n- 'computedomain' means a managed ComputeDomain whose Workload no longer exists and that has no matching OwnerReference.
+# HELP computedomain_controller_orphans_cleaned_total The total number of orphaned resources removed by the controller, per 'type'.\nThe label 'type' can have the following values:\n- 'computedomain' means a managed ComputeDomain whose Workload no longer exists and that has no matching OwnerReference (a subset of computedomain_controller_computedomains_deleted_total with result='success').
 # TYPE computedomain_controller_orphans_cleaned_total counter
 computedomain_controller_orphans_cleaned_total{replica_role="leader",type="computedomain"} 1
 `

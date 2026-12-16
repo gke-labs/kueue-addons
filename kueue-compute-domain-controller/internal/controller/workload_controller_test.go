@@ -127,12 +127,17 @@ func TestWorkloadReconciler(t *testing.T) {
 		testWorkloadName,
 		errors.New("resourceVersion mismatch"),
 	)
+	errCDConflict := apierrors.NewConflict(
+		testCDGroupResource,
+		testComputeDomainName,
+		errors.New("resourceVersion mismatch"),
+	)
 	errWorkloadNotFound := apierrors.NewNotFound(
 		schema.GroupResource{Group: kueue.SchemeGroupVersion.Group, Resource: "workloads"},
 		testWorkloadName,
 	)
 	errCDNotFound := apierrors.NewNotFound(
-		schema.GroupResource{Group: nvv1beta1.GroupName, Resource: "computedomains"},
+		testCDGroupResource,
 		testComputeDomainName,
 	)
 
@@ -288,6 +293,29 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantStatusApplyCount: 0,
+		},
+		"duplicate managed admission checks unactivated ComputeDomain delete conflict requeues cleanly": {
+			workload: baseWL.Clone().
+				AdmissionChecks(pendingCheck, pendingCheck2).
+				Obj(),
+			admissionChecks:      []*kueue.AdmissionCheck{managedAC, managedAC2},
+			computeDomains:       []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			cdDeleteErr:          errCDConflict,
+			wantResult:           ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:           []kueue.AdmissionCheckState{pendingCheck, pendingCheck2},
+			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantStatusApplyCount: 0,
+		},
+		"duplicate managed admission checks status apply conflict requeues cleanly": {
+			workload: baseWL.Clone().
+				AdmissionChecks(pendingCheck, pendingCheck2).
+				Obj(),
+			admissionChecks:      []*kueue.AdmissionCheck{managedAC, managedAC2},
+			statusApplyErr:       errApplyConflict,
+			wantResult:           ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:           []kueue.AdmissionCheckState{pendingCheck, pendingCheck2},
+			wantStatusApplyCount: 1,
+			wantFieldOwners:      []string{checkFieldOwner(testACName)},
 		},
 		"duplicate managed admission checks stay Pending with message and emit Warning event": {
 			workload: baseWL.Clone().
@@ -468,6 +496,36 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			wantStatusApplyCount: 1,
 			wantCounters:         computeDomainCounters{DeletedSuccess: 1},
+		},
+		"no matching podsets ComputeDomain delete conflict requeues cleanly": {
+			workload: baseWL.Clone().
+				PodSets(
+					utiltesting.MakePodSet("cpu-only", 2).
+						Container("app", cpuOne, cpuOne).
+						Obj(),
+				).
+				Obj(),
+			admissionChecks:      []*kueue.AdmissionCheck{managedAC},
+			computeDomains:       []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			cdDeleteErr:          errCDConflict,
+			wantResult:           ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:           []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantStatusApplyCount: 0,
+		},
+		"no matching podsets status apply conflict requeues cleanly": {
+			workload: baseWL.Clone().
+				PodSets(
+					utiltesting.MakePodSet("cpu-only", 2).
+						Container("app", cpuOne, cpuOne).
+						Obj(),
+				).
+				Obj(),
+			admissionChecks:      []*kueue.AdmissionCheck{managedAC},
+			statusApplyErr:       errApplyConflict,
+			wantResult:           ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:           []kueue.AdmissionCheckState{pendingCheck},
+			wantStatusApplyCount: 1,
 		},
 		"no matching podsets marks Ready without ComputeDomain and reports no wait time": {
 			workload: baseWL.Clone().
@@ -773,6 +831,65 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:  1,
 			wantAPIReaderGetCount: new(1),
 		},
+		"duplicate ComputeDomains with same creation timestamp prefer one with ready ResourceClaimTemplate": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-aaa-unready", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				// baseCD ("train-x7k2p") sorts after "train-aaa-unready" by name at the same timestamp,
+				// but has a ready matching ResourceClaimTemplate so it must be kept.
+				baseCD.Clone().Obj(),
+			},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			wantChecks:     []kueue.AdmissionCheckState{readyCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain train-aaa-unready",
+			},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(0),
+			wantCDPatchHasRV:      true,
+			wantCounters:          computeDomainCounters{DeletedSuccess: 1},
+			wantWaitTimeCount:     1,
+			wantWaitTimeSum:       10,
+		},
+		"duplicate ComputeDomains prefer activated ComputeDomain over older unactivated duplicate": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-aaa-older", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier.Add(-5 * time.Second)).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{
+				utiltesting.MakeResourceClaimTemplate("train-aaa-older", testWorkloadNamespace).
+					ComputeDomainUID(cdUID2).
+					WorkloadTarget().
+					Obj(),
+				baseRCT.Clone().Obj(),
+			},
+			wantChecks: []kueue.AdmissionCheckState{readyCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated("100").Obj(),
+			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain train-aaa-older",
+			},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(0),
+			wantCounters:          computeDomainCounters{DeletedSuccess: 1},
+			wantWaitTimeCount:     1,
+			wantWaitTimeSum:       10,
+		},
 		"cache-lag duplicate unactivated ComputeDomains keeps oldest and deletes extras": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
@@ -798,6 +915,31 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantCounters:          computeDomainCounters{DeletedSuccess: 1},
 			wantWaitTimeCount:     1,
 			wantWaitTimeSum:       10,
+		},
+		"duplicate ComputeDomain precondition conflict requeues cleanly without event or error count": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-newer", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier.Add(2 * time.Second)).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				baseCD.Clone().Obj(),
+			},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			cdDeleteErr:    errCDConflict,
+			wantResult:     ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("train-newer", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(earlier.Add(2 * time.Second)).
+					OwnerWorkload(baseWL.Obj()).
+					Obj(),
+				baseCD.Clone().Obj(),
+			},
+			wantStatusApplyCount: 0,
 		},
 		"duplicate ComputeDomain delete error is returned with Warning event and error count": {
 			workload:        baseWL.Clone().Obj(),
@@ -933,6 +1075,55 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:   0,
 			wantAPIReaderListCount: new(0),
 			wantCounters:           computeDomainCounters{DeletedSuccess: 1},
+		},
+		"mismatched ResourceClaimTemplate delete conflict requeues cleanly without event or error count": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{
+				utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
+					ComputeDomainUID("some-other-cd-uid").
+					WorkloadTarget().
+					Obj(),
+			},
+			cdDeleteErr:            errCDConflict,
+			wantResult:             ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:             []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:     []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantStatusApplyCount:   0,
+			wantAPIReaderListCount: new(0),
+		},
+		"mismatched ResourceClaimTemplate delete NotFound counts nothing and emits no event": {
+			workload:        baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{
+				utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
+					ComputeDomainUID("some-other-cd-uid").
+					WorkloadTarget().
+					Obj(),
+			},
+			cdDeleteErr:            errCDNotFound,
+			wantResult:             ctrl.Result{},
+			wantChecks:             []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:     []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantStatusApplyCount:   0,
+			wantAPIReaderListCount: new(0),
+		},
+		"managed admission check with parameters ComputeDomain delete conflict requeues cleanly": {
+			workload: baseWL.Clone().Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{
+				utiltesting.MakeAdmissionCheck(string(testACName)).
+					ControllerName(constants.ControllerName).
+					Parameters("example.io", "Config", "unsupported").
+					Obj(),
+			},
+			computeDomains:       []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			cdDeleteErr:          errCDConflict,
+			wantResult:           ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:           []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantStatusApplyCount: 0,
 		},
 		"managed admission check with parameters keeps check Pending and deletes unactivated ComputeDomain": {
 			workload: baseWL.Clone().Obj(),
@@ -1108,7 +1299,20 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount: 0,
 			wantCDPatchHasRV:     true,
 		},
-		"Workload status apply conflict is returned on crash resume without re-stamping": {
+		"ComputeDomain activation patch conflict requeues cleanly without Workload status apply": {
+			workload:             baseWL.Clone().Obj(),
+			admissionChecks:      []*kueue.AdmissionCheck{managedAC},
+			computeDomains:       []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			claimTemplates:       []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			cdPatchErr:           errCDConflict,
+			wantResult:           ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantChecks:           []kueue.AdmissionCheckState{pendingCheck},
+			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantWriteOrder:       []string{testWriteOpPatchCD},
+			wantStatusApplyCount: 0,
+			wantCDPatchHasRV:     true,
+		},
+		"Workload status apply conflict requeues cleanly on crash resume without re-stamping": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains: []*nvv1beta1.ComputeDomain{
@@ -1116,7 +1320,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			statusApplyErr: errApplyConflict,
-			wantErr:        errApplyConflict,
+			wantResult:     ctrl.Result{RequeueAfter: conflictRequeueDelay},
 			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("100").Obj(),
@@ -1125,13 +1329,13 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:  1,
 			wantAPIReaderGetCount: new(0),
 		},
-		"Workload status apply conflict is returned after activation": {
+		"Workload status apply conflict requeues cleanly after activation": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
 			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			statusApplyErr:  errApplyConflict,
-			wantErr:         errApplyConflict,
+			wantResult:      ctrl.Result{RequeueAfter: conflictRequeueDelay},
 			wantChecks:      []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("100").Obj(),
@@ -2283,5 +2487,277 @@ func TestMapAdmissionCheckToWorkloads(t *testing.T) {
 	}
 	if diff := cmp.Diff([]reconcile.Request(nil), r.mapAdmissionCheckToWorkloads(t.Context(), nil)); diff != "" {
 		t.Errorf("mapAdmissionCheckToWorkloads(nil) mismatch (-want,+got):\n%s", diff)
+	}
+}
+
+func TestHasReadyClaimTemplate(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+
+	baseCD := utiltesting.MakeComputeDomain(testComputeDomainName, testWorkloadNamespace).UID(cdUID1)
+	baseRCT := utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
+		ComputeDomainUID(cdUID1).
+		WorkloadTarget()
+
+	testCases := map[string]struct {
+		cd   *nvv1beta1.ComputeDomain
+		rcts []client.Object
+		want bool
+	}{
+		"ready matching ResourceClaimTemplate returns true": {
+			cd:   baseCD.Clone().Obj(),
+			rcts: []client.Object{baseRCT.Clone().Obj()},
+			want: true,
+		},
+		"missing ResourceClaimTemplate returns false": {
+			cd:   baseCD.Clone().Obj(),
+			want: false,
+		},
+		"deleting ResourceClaimTemplate returns false": {
+			cd: baseCD.Clone().Obj(),
+			rcts: []client.Object{
+				baseRCT.Clone().Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(now).Obj(),
+			},
+			want: false,
+		},
+		"mismatched ComputeDomain UID label returns false": {
+			cd: baseCD.Clone().Obj(),
+			rcts: []client.Object{
+				utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
+					ComputeDomainUID(cdUID2).
+					WorkloadTarget().
+					Obj(),
+			},
+			want: false,
+		},
+		"missing ComputeDomain UID label returns false": {
+			cd: baseCD.Clone().Obj(),
+			rcts: []client.Object{
+				utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
+					WorkloadTarget().
+					Obj(),
+			},
+			want: false,
+		},
+		"missing ComputeDomain UID label with empty ComputeDomain UID returns false": {
+			cd: utiltesting.MakeComputeDomain(testComputeDomainName, testWorkloadNamespace).Obj(),
+			rcts: []client.Object{
+				utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
+					WorkloadTarget().
+					Obj(),
+			},
+			want: false,
+		},
+		"empty ComputeDomain UID label with empty ComputeDomain UID returns false": {
+			cd: utiltesting.MakeComputeDomain(testComputeDomainName, testWorkloadNamespace).Obj(),
+			rcts: []client.Object{
+				utiltesting.MakeResourceClaimTemplate(testComputeDomainName, testWorkloadNamespace).
+					ComputeDomainUID("").
+					WorkloadTarget().
+					Obj(),
+			},
+			want: false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := resourcev1.AddToScheme(scheme); err != nil {
+				t.Fatalf("failed to add resourcev1 scheme: %v", err)
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(tc.rcts...).
+				Build()
+			r := NewWorkloadReconciler(fakeClient, fakeClient, nil, sets.New(testGPUResourceName))
+			if got := r.hasReadyClaimTemplate(t.Context(), tc.cd); got != tc.want {
+				t.Errorf("hasReadyClaimTemplate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrioritizeActiveComputeDomains(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	older := now.Add(-10 * time.Second)
+	newer := now.Add(-5 * time.Second)
+
+	testCases := map[string]struct {
+		cds       []*nvv1beta1.ComputeDomain
+		rcts      []client.Object
+		wantOrder []string
+	}{
+		"activated unready newer ComputeDomain precedes unactivated ready older ComputeDomain": {
+			cds: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("cd-older-ready", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(older).
+					Obj(),
+				utiltesting.MakeComputeDomain("cd-newer-activated", testWorkloadNamespace).
+					UID(cdUID1).
+					CreationTimestamp(newer).
+					Activated("100").
+					Obj(),
+			},
+			rcts: []client.Object{
+				utiltesting.MakeResourceClaimTemplate("cd-older-ready", testWorkloadNamespace).
+					ComputeDomainUID(cdUID2).
+					WorkloadTarget().
+					Obj(),
+			},
+			wantOrder: []string{"cd-newer-activated", "cd-older-ready"},
+		},
+		"ready unactivated newer ComputeDomain precedes unready older ComputeDomain": {
+			cds: []*nvv1beta1.ComputeDomain{
+				utiltesting.MakeComputeDomain("cd-older-unready", testWorkloadNamespace).
+					UID(cdUID2).
+					CreationTimestamp(older).
+					Obj(),
+				utiltesting.MakeComputeDomain("cd-newer-ready", testWorkloadNamespace).
+					UID(cdUID1).
+					CreationTimestamp(newer).
+					Obj(),
+			},
+			rcts: []client.Object{
+				utiltesting.MakeResourceClaimTemplate("cd-newer-ready", testWorkloadNamespace).
+					ComputeDomainUID(cdUID1).
+					WorkloadTarget().
+					Obj(),
+			},
+			wantOrder: []string{"cd-newer-ready", "cd-older-unready"},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := resourcev1.AddToScheme(scheme); err != nil {
+				t.Fatalf("failed to add resourcev1 scheme: %v", err)
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(tc.rcts...).
+				Build()
+			r := NewWorkloadReconciler(fakeClient, fakeClient, nil, sets.New(testGPUResourceName))
+			r.prioritizeActiveComputeDomains(t.Context(), tc.cds)
+			gotOrder := make([]string, 0, len(tc.cds))
+			for _, cd := range tc.cds {
+				gotOrder = append(gotOrder, cd.Name)
+			}
+			if diff := cmp.Diff(tc.wantOrder, gotOrder); diff != "" {
+				t.Errorf("prioritizeActiveComputeDomains() order mismatch (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestWorkloadReconcilerConflictRetryLimit(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	earlier := now.Add(-10 * time.Second)
+	errCDConflict := apierrors.NewConflict(
+		testCDGroupResource,
+		testComputeDomainName,
+		errors.New("resourceVersion mismatch"),
+	)
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme,
+		resourcev1.AddToScheme,
+		kueue.AddToScheme,
+		nvv1beta1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatalf("failed to register scheme: %v", err)
+		}
+	}
+
+	wl := utiltesting.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+		UID(testWorkloadUID).
+		ResourceVersion("100").
+		PodSets(utiltesting.MakePodSet("cpu-only", 1).
+			Container("app", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, nil).
+			Obj()).
+		ReserveQuotaAt(utiltesting.MakeAdmission("cq").Obj(), earlier).
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(earlier).Obj()).
+		Obj()
+	ac := utiltesting.MakeAdmissionCheck(string(testACName)).ControllerName(constants.ControllerName).Obj()
+	cd := utiltesting.MakeComputeDomain(testComputeDomainName, testWorkloadNamespace).
+		UID(cdUID1).
+		ResourceVersion("42").
+		OwnerWorkload(wl).
+		Obj()
+
+	var injectConflict bool
+	statusApply := utiltesting.StatusApplyRecorder[*kueueac.WorkloadApplyConfiguration]{}
+	funcs := statusApply.InterceptorFuncs()
+	funcs.Delete = func(
+		ctx context.Context,
+		c client.WithWatch,
+		obj client.Object,
+		opts ...client.DeleteOption,
+	) error {
+		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && injectConflict {
+			return errCDConflict
+		}
+		return c.Delete(ctx, obj, opts...)
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&kueue.Workload{}, &nvv1beta1.ComputeDomain{}).
+		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainWorkloadUIDIndexKey, indexComputeDomainByWorkloadUID).
+		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainUIDIndexKey, indexByUID).
+		WithObjects(wl, ac, cd).
+		WithInterceptorFuncs(funcs).
+		Build()
+
+	r := NewWorkloadReconciler(
+		fakeClient,
+		fakeClient,
+		nil,
+		sets.New(testGPUResourceName),
+		withClock(testingclock.NewFakePassiveClock(now)),
+	)
+	req := ctrl.Request{Namespace: testWorkloadNamespace, Name: testWorkloadName}
+
+	injectConflict = true
+	for attempt := 1; attempt <= maxFastConflictRetries; attempt++ {
+		gotResult, gotErr := r.Reconcile(t.Context(), req)
+		if gotErr != nil {
+			t.Fatalf("attempt %d: unexpected error: %v", attempt, gotErr)
+		}
+		if diff := cmp.Diff(ctrl.Result{RequeueAfter: conflictRequeueDelay}, gotResult); diff != "" {
+			t.Errorf("attempt %d: unexpected result (-want,+got):\n%s", attempt, diff)
+		}
+	}
+
+	gotResult, gotErr := r.Reconcile(t.Context(), req)
+	if diff := cmp.Diff(errCDConflict, gotErr, cmpopts.EquateErrors()); diff != "" {
+		t.Fatalf("overflow attempt: unexpected error (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(ctrl.Result{}, gotResult); diff != "" {
+		t.Errorf("overflow attempt: unexpected result (-want,+got):\n%s", diff)
+	}
+
+	// Next conflict starts a new window; a clean reconcile clears the counter.
+	gotResult, gotErr = r.Reconcile(t.Context(), req)
+	if gotErr != nil {
+		t.Fatalf("post-overflow conflict: unexpected error: %v", gotErr)
+	}
+	if diff := cmp.Diff(ctrl.Result{RequeueAfter: conflictRequeueDelay}, gotResult); diff != "" {
+		t.Errorf("post-overflow conflict: unexpected result (-want,+got):\n%s", diff)
+	}
+
+	injectConflict = false
+	gotResult, gotErr = r.Reconcile(t.Context(), req)
+	if gotErr != nil {
+		t.Fatalf("clean reconcile: unexpected error: %v", gotErr)
+	}
+	if diff := cmp.Diff(ctrl.Result{}, gotResult); diff != "" {
+		t.Errorf("clean reconcile: unexpected result (-want,+got):\n%s", diff)
+	}
+	if got := r.conflicts.count(req.NamespacedName); got != 0 {
+		t.Errorf("conflict count after clean reconcile = %d, want 0", got)
 	}
 }

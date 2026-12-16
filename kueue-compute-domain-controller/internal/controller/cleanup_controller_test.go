@@ -31,7 +31,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -384,9 +383,8 @@ func TestCleanupReconciler(t *testing.T) {
 	errGetACFailed := errors.New("get admission check failed")
 	errDeleteFailed := errors.New("delete failed")
 	errPatchFailed := errors.New("patch failed")
-	cdGroupResource := schema.GroupResource{Group: nvv1beta1.GroupName, Resource: "computedomains"}
-	errCDNotFound := apierrors.NewNotFound(cdGroupResource, testCleanupCDName)
-	errCDConflict := apierrors.NewConflict(cdGroupResource, testCleanupCDName, errors.New("resourceVersion conflict"))
+	errCDNotFound := apierrors.NewNotFound(testCDGroupResource, testCleanupCDName)
+	errCDConflict := apierrors.NewConflict(testCDGroupResource, testCleanupCDName, errors.New("resourceVersion conflict"))
 	wantTimeoutEvent := "Warning " + eventReasonTeardownTimeout +
 		" Deleted stale ComputeDomain " + testCleanupCDName +
 		" after teardown timeout " + teardownTimeout.String() + " with active Pods"
@@ -601,7 +599,7 @@ func TestCleanupReconciler(t *testing.T) {
 			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano),
 		},
-		"conflict clearing teardown-started-at is returned": {
+		"conflict clearing teardown-started-at requeues cleanly": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
 				baseWL.Clone().Obj(),
@@ -612,7 +610,7 @@ func TestCleanupReconciler(t *testing.T) {
 			},
 			timeout:               teardownTimeout,
 			patchErr:              errCDConflict,
-			wantErr:               errCDConflict,
+			wantResult:            ctrl.Result{RequeueAfter: conflictRequeueDelay},
 			wantPatchCalls:        1,
 			wantPatchHasRV:        true,
 			wantTeardownStartedAt: now.Add(-1 * time.Minute).Format(time.RFC3339Nano),
@@ -773,15 +771,28 @@ func TestCleanupReconciler(t *testing.T) {
 			wantEvents:            []string{wantDeleteFailedEvent},
 			wantCounters:          computeDomainCounters{DeletedError: 1},
 		},
-		"UID precondition conflict on delete returns error without count or event": {
+		"UID precondition conflict on delete requeues cleanly without count or event": {
 			objects: []client.Object{
 				managedAC.Clone().Obj(),
 				baseWL.Clone().FinishedAt(now).Obj(),
 				baseCD.Clone().Obj(),
 			},
-			timeout:   teardownTimeout,
-			deleteErr: errCDConflict,
-			wantErr:   errCDConflict,
+			timeout:    teardownTimeout,
+			deleteErr:  errCDConflict,
+			wantResult: ctrl.Result{RequeueAfter: conflictRequeueDelay},
+		},
+		"conflict recording teardown-started-at requeues cleanly": {
+			objects: []client.Object{
+				managedAC.Clone().Obj(),
+				baseWL.Clone().EvictedAt(now).Obj(),
+				baseCD.Clone().Obj(),
+				runningPod.Clone().Obj(),
+			},
+			timeout:        teardownTimeout,
+			patchErr:       errCDConflict,
+			wantResult:     ctrl.Result{RequeueAfter: conflictRequeueDelay},
+			wantPatchCalls: 1,
+			wantPatchHasRV: true,
 		},
 		"NotFound on delete after teardown timeout emits no event and counts nothing": {
 			objects: []client.Object{
@@ -1794,5 +1805,91 @@ func TestMapAdmissionCheckToComputeDomains(t *testing.T) {
 	}
 	if diff := cmp.Diff([]reconcile.Request(nil), r.mapAdmissionCheckToComputeDomains(t.Context(), nil)); diff != "" {
 		t.Errorf("mapAdmissionCheckToComputeDomains(nil) mismatch (-want,+got):\n%s", diff)
+	}
+}
+
+func TestCleanupReconcilerConflictRetryLimit(t *testing.T) {
+	errCDConflict := apierrors.NewConflict(testCDGroupResource, testCleanupCDName, errors.New("resourceVersion conflict"))
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add corev1 scheme: %v", err)
+	}
+	if err := kueue.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add kueue scheme: %v", err)
+	}
+	if err := nvv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add nvv1beta1 scheme: %v", err)
+	}
+
+	var injectConflict bool
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			utiltesting.MakeComputeDomain(testCleanupCDName, testCleanupNS).
+				UID("cd-uid-1").
+				ResourceVersion("42").
+				WorkloadUID("missing-wl-uid").
+				Obj(),
+		).
+		WithIndex(&nvv1beta1.ComputeDomain{}, computeDomainWorkloadUIDIndexKey, indexComputeDomainByWorkloadUID).
+		WithIndex(&kueue.Workload{}, workloadUIDIndexKey, indexByUID).
+		WithIndex(&corev1.Pod{}, activePodComputeDomainIndexKey, indexActivePodByComputeDomain).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(
+				ctx context.Context,
+				c client.WithWatch,
+				obj client.Object,
+				opts ...client.DeleteOption,
+			) error {
+				if injectConflict {
+					return errCDConflict
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := NewCleanupReconciler(fakeClient, nil, WithTeardownTimeout(0))
+	req := ctrl.Request{Namespace: testCleanupNS, Name: testCleanupCDName}
+
+	injectConflict = true
+	for attempt := 1; attempt <= maxFastConflictRetries; attempt++ {
+		gotResult, gotErr := r.Reconcile(t.Context(), req)
+		if gotErr != nil {
+			t.Fatalf("attempt %d: unexpected error: %v", attempt, gotErr)
+		}
+		if diff := cmp.Diff(ctrl.Result{RequeueAfter: conflictRequeueDelay}, gotResult); diff != "" {
+			t.Errorf("attempt %d: unexpected result (-want,+got):\n%s", attempt, diff)
+		}
+	}
+
+	gotResult, gotErr := r.Reconcile(t.Context(), req)
+	if diff := cmp.Diff(errCDConflict, gotErr, cmpopts.EquateErrors()); diff != "" {
+		t.Fatalf("overflow attempt: unexpected error (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(ctrl.Result{}, gotResult); diff != "" {
+		t.Errorf("overflow attempt: unexpected result (-want,+got):\n%s", diff)
+	}
+
+	// Next conflict starts a new window; a clean reconcile clears the counter.
+	gotResult, gotErr = r.Reconcile(t.Context(), req)
+	if gotErr != nil {
+		t.Fatalf("post-overflow conflict: unexpected error: %v", gotErr)
+	}
+	if diff := cmp.Diff(ctrl.Result{RequeueAfter: conflictRequeueDelay}, gotResult); diff != "" {
+		t.Errorf("post-overflow conflict: unexpected result (-want,+got):\n%s", diff)
+	}
+
+	injectConflict = false
+	gotResult, gotErr = r.Reconcile(t.Context(), req)
+	if gotErr != nil {
+		t.Fatalf("clean reconcile: unexpected error: %v", gotErr)
+	}
+	if diff := cmp.Diff(ctrl.Result{}, gotResult); diff != "" {
+		t.Errorf("clean reconcile: unexpected result (-want,+got):\n%s", diff)
+	}
+	if got := r.conflicts.count(req.NamespacedName); got != 0 {
+		t.Errorf("conflict count after clean reconcile = %d, want 0", got)
 	}
 }

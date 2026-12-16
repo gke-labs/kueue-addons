@@ -81,10 +81,10 @@ To scrape them with the Prometheus Operator, uncomment the `[PROMETHEUS]` sectio
 | Metric name | Type | Description | Labels |
 | --- | --- | --- | --- |
 | `computedomain_controller_computedomains_created_total` | Counter | Attempts to create a ComputeDomain. | `result`: possible values are `success` or `error`<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
-| `computedomain_controller_computedomains_deleted_total` | Counter | Attempts to delete a ComputeDomain. | `result`: possible values are `success` or `error`<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
+| `computedomain_controller_computedomains_deleted_total` | Counter | Controller-initiated attempts to delete a ComputeDomain (including orphan cleanups, excluding OwnerReference garbage collection cascades, NotFound, and failed preconditions). | `result`: possible values are `success` or `error`<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 | `computedomain_controller_active_computedomains` | Gauge | Managed ComputeDomains that exist and are not being deleted. | `replica_role`: one of `leader`, `follower`, or `standalone` |
 | `computedomain_controller_admission_check_wait_time_seconds` | Histogram | Time that the AdmissionCheck of a Workload with reserved quota is Pending. | `replica_role`: one of `leader`, `follower`, or `standalone` |
-| `computedomain_controller_orphans_cleaned_total` | Counter | ComputeDomains that the controller deleted because their Workload no longer exists and they had no matching OwnerReference. | `type`: the kind of orphan, only `computedomain` at this time<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
+| `computedomain_controller_orphans_cleaned_total` | Counter | ComputeDomains that the controller deleted because their Workload no longer exists and they had no matching OwnerReference (a subset of `computedomain_controller_computedomains_deleted_total` with `result="success"`). | `type`: the kind of orphan, only `computedomain` at this time<br> `replica_role`: one of `leader`, `follower`, or `standalone` |
 
 The names, the `replica_role` label and the histogram buckets follow the Kueue conventions. See the [Kueue metrics reference](https://kueue.sigs.k8s.io/docs/reference/metrics/) and [Setup Prometheus](https://kueue.sigs.k8s.io/docs/tasks/manage/observability/setup_prometheus/).
 
