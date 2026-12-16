@@ -95,7 +95,9 @@ type Config struct {
 	ManagedResources sets.Set[corev1.ResourceName]
 
 	// TeardownTimeout is the maximum duration to wait for workload pods to stop before
-	// deleting a stale ComputeDomain. Zero skips the active-pod check and deletes immediately.
+	// the controller deletes a stale ComputeDomain. Zero skips the active-pod check and
+	// deletes immediately. It does not apply when Kubernetes garbage collection deletes an
+	// owned ComputeDomain after its Workload is deleted.
 	TeardownTimeout time.Duration
 
 	// CleanupResyncPeriod is the periodic resync interval for managed ComputeDomain objects.
@@ -138,8 +140,9 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		&c.TeardownTimeout,
 		"teardown-timeout",
 		c.TeardownTimeout,
-		"Maximum wait for workload pods to stop before deleting a stale ComputeDomain (0s to 1h). "+
-			"Set to 0s to skip the active-pod check and delete immediately.",
+		"Maximum wait for workload pods to stop before the controller deletes a stale ComputeDomain (0s to 1h). "+
+			"Set to 0s to skip the active-pod check and delete immediately. "+
+			"Does not apply when Kubernetes garbage collection deletes the owned ComputeDomain on Workload deletion.",
 	)
 	fs.DurationVar(
 		&c.CleanupResyncPeriod,

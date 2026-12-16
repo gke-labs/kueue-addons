@@ -8,7 +8,7 @@ When a Kueue `ClusterQueue` attaches an `AdmissionCheck` handled by `kueue-addon
 
 - **AdmissionCheck controller:** Sets `Active=True` on managed `AdmissionCheck` objects when `spec.parameters` is unset, or `Active=False` (`ParametersNotSupported`) when parameters are provided.
 - **Workload controller:** For reserved `Workload`s that request a configured extended resource (default `nvidia.com/gpu`), creates a per-attempt `ComputeDomain`, waits for the NVIDIA DRA driver to create the workload `ResourceClaimTemplate`, activates the `ComputeDomain`, injects `compute-domain.kueue-addons.gke.io/name` and `compute-domain.kueue-addons.gke.io/containers` into `PodSetUpdates`, and marks the check `Ready`. CPU-only workloads pass with empty `PodSetUpdates` and no `ComputeDomain`.
-- **Cleanup controller:** Deletes stale or superseded `ComputeDomain` objects when their owner `Workload` finishes, is evicted, is deleted, or stops referencing the check, waiting up to `--teardown-timeout` for labeled active Pods to terminate.
+- **Cleanup controller:** Deletes stale, superseded, or orphaned `ComputeDomain` objects when their owner `Workload` finishes, is evicted, loses quota reservation, stops referencing the check, or is missing (for example after `--cascade=orphan`), waiting up to `--teardown-timeout` for labeled active Pods to terminate. Normal `Workload` (or parent `Job`/`JobSet`) deletion cascades to the owned `ComputeDomain` via its Kubernetes `OwnerReference`, bypassing `--teardown-timeout`.
 - **Pod webhook:** Injects a `ResourceClaimTemplate` claim and container `resources.claims` entries into new Pods carrying `compute-domain.kueue-addons.gke.io/name`, and rejects malformed ComputeDomain Pod metadata.
 
 ## Prerequisites
@@ -27,7 +27,7 @@ When a Kueue `ClusterQueue` attaches an `AdmissionCheck` handled by `kueue-addon
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--managed-resources` | `nvidia.com/gpu` | Comma-separated list of 1 to 8 extended resource names whose PodSets and containers receive ComputeDomain metadata. |
-| `--teardown-timeout` | `5m` | Maximum wait (`0s` to `1h`) for active labeled Pods to stop before deleting a stale `ComputeDomain`; `0s` deletes immediately. |
+| `--teardown-timeout` | `5m` | Maximum wait (`0s` to `1h`) for active labeled Pods to stop before the controller deletes a stale `ComputeDomain`; `0s` deletes immediately. Does not apply when a `Workload` (or its parent `Job`/`JobSet`) is deleted and Kubernetes garbage collection removes the owned `ComputeDomain` via `OwnerReference`. |
 | `--cleanup-resync-period` | `10m` | Periodic resync interval (`1m` to `24h`) for managed `ComputeDomain` objects. |
 | `--leader-elect` | `false` | Enable leader election (`true` in the default deployment manifests). |
 | `--metrics-bind-address` | `0` | Metrics bind address (`:8443` in `config/default`, `0` disables metrics). |
