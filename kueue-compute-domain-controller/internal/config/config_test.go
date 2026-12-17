@@ -47,6 +47,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 		args                    []string
 		wantManaged             sets.Set[corev1.ResourceName]
 		wantTeardownTimeout     time.Duration
+		wantPendingTimeout      *time.Duration
 		wantCleanupResyncPeriod time.Duration
 		wantWebhookPort         int
 		wantInternalCert        *InternalCertManagement
@@ -210,6 +211,30 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			wantCleanupResyncPeriod: 10 * time.Minute,
 			wantWebhookPort:         9443,
 		},
+		"pending timeout zero disables pending timeout": {
+			args:                    []string{"--pending-timeout=0s"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantPendingTimeout:      new(time.Duration(0)),
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
+		},
+		"pending timeout at lower bound 1m": {
+			args:                    []string{"--pending-timeout=1m"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantPendingTimeout:      new(time.Minute),
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
+		},
+		"pending timeout at upper bound 24h": {
+			args:                    []string{"--pending-timeout=24h"},
+			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
+			wantTeardownTimeout:     5 * time.Minute,
+			wantPendingTimeout:      new(24 * time.Hour),
+			wantCleanupResyncPeriod: 10 * time.Minute,
+			wantWebhookPort:         9443,
+		},
 		"cleanup resync period at lower bound 1m": {
 			args:                    []string{"--cleanup-resync-period=1m"},
 			wantManaged:             sets.New[corev1.ResourceName]("nvidia.com/gpu"),
@@ -329,6 +354,18 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			args:     []string{"--teardown-timeout=1h1s"},
 			wantErrs: []error{errInvalidTeardownTimeout},
 		},
+		"negative pending timeout": {
+			args:     []string{"--pending-timeout=-1s"},
+			wantErrs: []error{errInvalidPendingTimeout},
+		},
+		"pending timeout below 1m": {
+			args:     []string{"--pending-timeout=59s"},
+			wantErrs: []error{errInvalidPendingTimeout},
+		},
+		"pending timeout above 24h": {
+			args:     []string{"--pending-timeout=24h1s"},
+			wantErrs: []error{errInvalidPendingTimeout},
+		},
 		"cleanup resync period below 1m": {
 			args:     []string{"--cleanup-resync-period=59s"},
 			wantErrs: []error{errInvalidCleanupResyncPeriod},
@@ -354,8 +391,8 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			wantErrs: []error{errInvalidWebhookPort},
 		},
 		"all flags invalid": {
-			args:     []string{"--managed-resources=", "--teardown-timeout=2h", "--cleanup-resync-period=10s"},
-			wantErrs: []error{errInvalidManagedResources, errInvalidTeardownTimeout, errInvalidCleanupResyncPeriod},
+			args:     []string{"--managed-resources=", "--teardown-timeout=2h", "--pending-timeout=30s", "--cleanup-resync-period=10s"},
+			wantErrs: []error{errInvalidManagedResources, errInvalidTeardownTimeout, errInvalidPendingTimeout, errInvalidCleanupResyncPeriod},
 		},
 	}
 
@@ -391,6 +428,13 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantTeardownTimeout, cfg.TeardownTimeout); diff != "" {
 				t.Errorf("unexpected TeardownTimeout (-want,+got):\n%s", diff)
+			}
+			wantPendingTimeout := defaultPendingTimeout
+			if tc.wantPendingTimeout != nil {
+				wantPendingTimeout = *tc.wantPendingTimeout
+			}
+			if diff := cmp.Diff(wantPendingTimeout, cfg.PendingTimeout); diff != "" {
+				t.Errorf("unexpected PendingTimeout (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantCleanupResyncPeriod, cfg.CleanupResyncPeriod); diff != "" {
 				t.Errorf("unexpected CleanupResyncPeriod (-want,+got):\n%s", diff)

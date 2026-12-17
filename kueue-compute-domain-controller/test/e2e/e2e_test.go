@@ -973,7 +973,7 @@ var _ = Describe("Manager", Ordered, func() {
 			}).Should(Succeed())
 		})
 
-		It("should keep duplicate managed AdmissionChecks Pending and emit a Warning for a Job", func(ctx SpecContext) {
+		It("should reject duplicate managed AdmissionChecks and deactivate the Workload for a Job", func(ctx SpecContext) {
 			const (
 				rfName  = kueue.ResourceFlavorReference("gb200-dup-e2e")
 				acName1 = kueue.AdmissionCheckReference("compute-domain-dup-1-e2e")
@@ -1060,7 +1060,7 @@ var _ = Describe("Manager", Ordered, func() {
 				Obj()
 			Expect(k8sClient.Create(ctx, job)).To(Succeed())
 
-			By("verifying both checks stay Pending, Warning event is emitted, and Job stays suspended")
+			By("verifying duplicate checks trigger deactivation, release quota, emit Warning, and keep Job suspended")
 			Eventually(func(g Gomega) {
 				wlList := &kueue.WorkloadList{}
 				g.Expect(k8sClient.List(
@@ -1070,13 +1070,13 @@ var _ = Describe("Manager", Ordered, func() {
 				)).To(Succeed())
 				g.Expect(wlList.Items).To(HaveLen(1))
 				gotWL := wlList.Items[0]
-				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadQuotaReserved)).To(BeTrue())
+				g.Expect(gotWL.Spec.Active).To(HaveValue(BeFalse()))
+				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadQuotaReserved)).To(BeFalse())
 				g.Expect(apimeta.IsStatusConditionTrue(gotWL.Status.Conditions, kueue.WorkloadAdmitted)).To(BeFalse())
-				g.Expect(gotWL.Status.AdmissionChecks).To(HaveLen(2))
-				for _, check := range gotWL.Status.AdmissionChecks {
-					g.Expect(check.State).To(Equal(kueue.CheckStatePending))
-					g.Expect(check.Message).To(ContainSubstring("multiple AdmissionChecks"))
-				}
+				evictedCond := apimeta.FindStatusCondition(gotWL.Status.Conditions, kueue.WorkloadEvicted)
+				g.Expect(evictedCond).NotTo(BeNil())
+				g.Expect(evictedCond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(evictedCond.Message).To(ContainSubstring("multiple AdmissionChecks"))
 
 				cdList := &nvv1beta1.ComputeDomainList{}
 				g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(Succeed())
@@ -1084,8 +1084,7 @@ var _ = Describe("Manager", Ordered, func() {
 
 				gotJob := &batchv1.Job{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), gotJob)).To(Succeed())
-				g.Expect(gotJob.Spec.Suspend).NotTo(BeNil())
-				g.Expect(*gotJob.Spec.Suspend).To(BeTrue())
+				g.Expect(gotJob.Spec.Suspend).To(HaveValue(BeTrue()))
 
 				evList := &eventsv1.EventList{}
 				g.Expect(k8sClient.List(ctx, evList, client.InNamespace(ns.Name))).To(Succeed())
