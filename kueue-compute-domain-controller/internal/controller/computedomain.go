@@ -290,19 +290,87 @@ func compareComputeDomainsByAge(a, b *nvv1beta1.ComputeDomain) int {
 	return cmp.Compare(a.Name, b.Name)
 }
 
-// isStaleActivatedComputeDomain reports whether cd was activated for a different
-// Workload ResourceVersion than workloadRV. An empty annotation means unactivated;
-// an exact match means activation for this Workload version is in progress and
-// safe to resume because the AdmissionCheck has not yet transitioned to Ready.
-func isStaleActivatedComputeDomain(cd *nvv1beta1.ComputeDomain, workloadRV string) bool {
-	activatedRV := cd.Annotations[constants.ActivatedAnnotation]
-	return activatedRV != "" && activatedRV != workloadRV
+// computeWorkloadReservationKey returns the Workload-scoped portion of the activation key:
+// eviction count, requeue count, QuotaReserved and Evicted condition transition metadata,
+// and admitted ClusterQueue. It stays constant across unrelated Workload updates.
+func computeWorkloadReservationKey(wl *kueue.Workload) string {
+	if wl == nil {
+		return ""
+	}
+	var evictions int64
+	if wl.Status.SchedulingStats != nil {
+		for i := range wl.Status.SchedulingStats.Evictions {
+			evictions += int64(wl.Status.SchedulingStats.Evictions[i].Count)
+		}
+	}
+	var requeues int32
+	if wl.Status.RequeueState != nil && wl.Status.RequeueState.Count != nil {
+		requeues = *wl.Status.RequeueState.Count
+	}
+	var quotaReserved string
+	if c := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved); c != nil && !c.LastTransitionTime.IsZero() {
+		quotaReserved = c.LastTransitionTime.UTC().Format(time.RFC3339)
+	}
+	var evicted string
+	if c := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted); c != nil {
+		if !c.LastTransitionTime.IsZero() {
+			evicted = string(c.Status) + "@" + c.LastTransitionTime.UTC().Format(time.RFC3339)
+		} else {
+			evicted = string(c.Status)
+		}
+	}
+	var clusterQueue string
+	if wl.Status.Admission != nil {
+		clusterQueue = string(wl.Status.Admission.ClusterQueue)
+	}
+	return fmt.Sprintf(
+		"e=%d;r=%d;q=%s;ev=%s;cq=%s",
+		evictions,
+		requeues,
+		quotaReserved,
+		evicted,
+		clusterQueue,
+	)
 }
 
-func findStaleActivatedComputeDomain(cds []nvv1beta1.ComputeDomain, workloadRV string) *nvv1beta1.ComputeDomain {
+// ComputeActivationKey returns a deterministic identity for the current admission attempt
+// of check on wl. It stays stable across unrelated Workload updates (such as another
+// AdmissionCheck updating its own state, PodsReady updates, or metadata edits), and
+// changes whenever wl is evicted, re-queued, re-reserved, or check resets or retries.
+func ComputeActivationKey(wl *kueue.Workload, check *kueue.AdmissionCheckState) string {
+	var checkName, checkTransition string
+	var checkRetry int32
+	if check != nil {
+		checkName = string(check.Name)
+		if !check.LastTransitionTime.IsZero() {
+			checkTransition = check.LastTransitionTime.UTC().Format(time.RFC3339)
+		}
+		if check.RetryCount != nil {
+			checkRetry = *check.RetryCount
+		}
+	}
+	return fmt.Sprintf(
+		"v1:%s;c=%s;ct=%s;cr=%d",
+		computeWorkloadReservationKey(wl),
+		checkName,
+		checkTransition,
+		checkRetry,
+	)
+}
+
+// isStaleActivatedComputeDomain reports whether cd was activated for a different
+// admission attempt than activationKey. An empty annotation means unactivated;
+// an exact match means activation for this admission attempt is in progress and
+// safe to resume because the AdmissionCheck has not yet transitioned to Ready.
+func isStaleActivatedComputeDomain(cd *nvv1beta1.ComputeDomain, activationKey string) bool {
+	activated := cd.Annotations[constants.ActivatedAnnotation]
+	return activated != "" && activated != activationKey
+}
+
+func findStaleActivatedComputeDomain(cds []nvv1beta1.ComputeDomain, activationKey string) *nvv1beta1.ComputeDomain {
 	var oldest *nvv1beta1.ComputeDomain
 	for i := range cds {
-		if !isStaleActivatedComputeDomain(&cds[i], workloadRV) {
+		if !isStaleActivatedComputeDomain(&cds[i], activationKey) {
 			continue
 		}
 		if oldest == nil || compareComputeDomainsByAge(&cds[i], oldest) < 0 {

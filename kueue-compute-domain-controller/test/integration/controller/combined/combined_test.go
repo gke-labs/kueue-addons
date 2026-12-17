@@ -33,6 +33,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/controller"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
 )
 
@@ -112,9 +113,13 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			g.Expect(createdCD.Annotations).NotTo(gomega.HaveKey(constants.ActivatedAnnotation))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("creating the matching ResourceClaimTemplate and verifying RV activation and Ready status")
+		ginkgo.By("creating the matching ResourceClaimTemplate and verifying activation key and Ready status")
 		wlBeforeActivation := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wlBeforeActivation)).To(gomega.Succeed())
+		wantActivationKey := controller.ComputeActivationKey(
+			wlBeforeActivation,
+			&wlBeforeActivation.Status.AdmissionChecks[0],
+		)
 
 		rct := utiltesting.MakeResourceClaimTemplate(createdCD.Name, ns.Name).
 			ComputeDomainUID(createdCD.UID).
@@ -126,7 +131,7 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			gotCD := &nvv1beta1.ComputeDomain{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&createdCD), gotCD)).To(gomega.Succeed())
 			g.Expect(gotCD.Annotations).To(
-				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, wlBeforeActivation.ResourceVersion),
+				gomega.HaveKeyWithValue(constants.ActivatedAnnotation, wantActivationKey),
 			)
 
 			gotWL := &kueue.Workload{}
@@ -147,8 +152,23 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("recovers a stale activated ComputeDomain after Workload RV advances", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("keeps activated CD across benign bumps and recovers after eviction", func(ctx ginkgo.SpecContext) {
 		now := time.Now().UTC()
+
+		const otherControllerName = "example.com/other-controller"
+		otherACName := kueue.AdmissionCheckReference("other-" + ns.Name)
+		otherAC := utiltesting.MakeAdmissionCheck(string(otherACName)).
+			ControllerName(otherControllerName).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, otherAC)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+			gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, otherAC))).To(gomega.Succeed())
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			cached := &kueue.AdmissionCheck{}
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(otherAC), cached)).To(gomega.Succeed())
+			g.Expect(cached.Spec.ControllerName).To(gomega.Equal(otherControllerName))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("creating a GPU Workload with QuotaReserved and waiting for unactivated cd1")
 		wl := utiltesting.MakeWorkload("wl-post-conflict", ns.Name).
@@ -171,10 +191,11 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			g.Expect(cd1.Annotations).NotTo(gomega.HaveKey(constants.ActivatedAnnotation))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("stamping cd1 with the current Workload RV and verifying Cleanup keeps it while RV matches")
+		ginkgo.By("stamping cd1 with the current activation key and verifying Cleanup keeps it across benign updates")
 		currentWL := &kueue.Workload{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), currentWL)).To(gomega.Succeed())
 		matchedRV := currentWL.ResourceVersion
+		activationKey := controller.ComputeActivationKey(currentWL, &currentWL.Status.AdmissionChecks[0])
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			cachedWL := &kueue.Workload{}
@@ -189,17 +210,10 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			if gotCD.Annotations == nil {
 				gotCD.Annotations = make(map[string]string, 1)
 			}
-			gotCD.Annotations[constants.ActivatedAnnotation] = matchedRV
+			gotCD.Annotations[constants.ActivatedAnnotation] = activationKey
 			g.Expect(k8sClient.Patch(ctx, gotCD, patch)).To(gomega.Succeed())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
-		gomega.Consistently(func(g gomega.Gomega) {
-			gotCD := &nvv1beta1.ComputeDomain{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), gotCD)).To(gomega.Succeed())
-			g.Expect(gotCD.Annotations).To(gomega.HaveKeyWithValue(constants.ActivatedAnnotation, matchedRV))
-		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
-
-		ginkgo.By("bumping Workload RV via an unrelated annotation to trigger end-to-end recovery")
 		gomega.Eventually(func(g gomega.Gomega) {
 			latestWL := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
@@ -210,6 +224,45 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			latestWL.Annotations["test.kueue-addons.gke.io/rv-bump"] = "1"
 			g.Expect(k8sClient.Patch(ctx, latestWL, patch)).To(gomega.Succeed())
 			g.Expect(latestWL.ResourceVersion).NotTo(gomega.Equal(matchedRV))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		var bumpedRV string
+		gomega.Eventually(func(g gomega.Gomega) {
+			latestWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
+			otherCheck := utiltesting.MakeAdmissionCheckState(otherACName).
+				State(kueue.CheckStateReady).
+				LastTransitionTime(now).
+				Obj()
+			updated := utiltesting.FromWorkload(latestWL).
+				AdmissionChecks(latestWL.Status.AdmissionChecks[0], otherCheck).
+				Obj()
+			g.Expect(k8sClient.Status().Update(ctx, updated)).To(gomega.Succeed())
+			bumpedRV = updated.ResourceVersion
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			cachedWL := &kueue.Workload{}
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(wl), cachedWL)).To(gomega.Succeed())
+			g.Expect(cachedWL.ResourceVersion).To(gomega.Equal(bumpedRV))
+			g.Expect(cachedWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			gotCD := &nvv1beta1.ComputeDomain{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&cd1), gotCD)).To(gomega.Succeed())
+			g.Expect(gotCD.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
+			g.Expect(gotCD.Annotations).To(gomega.HaveKeyWithValue(constants.ActivatedAnnotation, activationKey))
+		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("advancing the Workload admission cycle with an eviction stat to trigger recovery")
+		gomega.Eventually(func(g gomega.Gomega) {
+			latestWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), latestWL)).To(gomega.Succeed())
+			advanced := utiltesting.FromWorkload(latestWL).
+				SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
+				Obj()
+			g.Expect(k8sClient.Status().Update(ctx, advanced)).To(gomega.Succeed())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("verifying Cleanup deletes cd1 and WorkloadReconciler creates fresh cd2")
@@ -235,10 +288,14 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			gotWL := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
-			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
-			g.Expect(gotWL.Status.AdmissionChecks[0].State).To(gomega.Equal(kueue.CheckStateReady))
-			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates).To(gomega.HaveLen(1))
-			g.Expect(gotWL.Status.AdmissionChecks[0].PodSetUpdates[0].Labels).To(
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
+			idx := slices.IndexFunc(gotWL.Status.AdmissionChecks, func(c kueue.AdmissionCheckState) bool {
+				return c.Name == acName
+			})
+			g.Expect(idx).NotTo(gomega.Equal(-1))
+			g.Expect(gotWL.Status.AdmissionChecks[idx].State).To(gomega.Equal(kueue.CheckStateReady))
+			g.Expect(gotWL.Status.AdmissionChecks[idx].PodSetUpdates).To(gomega.HaveLen(1))
+			g.Expect(gotWL.Status.AdmissionChecks[idx].PodSetUpdates[0].Labels).To(
 				gomega.HaveKeyWithValue(constants.PodComputeDomainLabel, cd2.Name),
 			)
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
@@ -310,7 +367,10 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			current := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
-			evicted := utiltesting.FromWorkload(current).EvictedAt(now).Obj()
+			evicted := utiltesting.FromWorkload(current).
+				EvictedAt(now).
+				SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
+				Obj()
 			g.Expect(k8sClient.Status().Update(ctx, evicted)).To(gomega.Succeed())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
@@ -320,12 +380,12 @@ var _ = ginkgo.Describe("Combined Reconcilers", func() {
 			g.Expect(gotCD.Annotations).To(gomega.HaveKey(constants.TeardownStartedAtAnnotation))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("clearing Evicted and resetting the check to Pending while the Pod is still Running")
+		ginkgo.By("clearing Evicted and resetting the check to Pending within the same second while the Pod is Running")
 		gomega.Eventually(func(g gomega.Gomega) {
 			current := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
 			reAdmit := utiltesting.FromWorkload(current).
-				RemoveCondition(kueue.WorkloadEvicted).
+				EvictedFalseAt(now).
 				AdmissionChecks(utiltesting.MakeAdmissionCheckState(acName).LastTransitionTime(now).Obj()).
 				Obj()
 			g.Expect(k8sClient.Status().Update(ctx, reAdmit)).To(gomega.Succeed())

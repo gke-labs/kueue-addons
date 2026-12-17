@@ -115,9 +115,9 @@ func (w *ComputeDomainWrapper) Annotation(key, value string) *ComputeDomainWrapp
 	return w
 }
 
-// Activated sets the activated annotation to the given Workload ResourceVersion.
-func (w *ComputeDomainWrapper) Activated(workloadRV string) *ComputeDomainWrapper {
-	return w.Annotation(constants.ActivatedAnnotation, workloadRV)
+// Activated sets the activated annotation to the given activation key.
+func (w *ComputeDomainWrapper) Activated(activationKey string) *ComputeDomainWrapper {
+	return w.Annotation(constants.ActivatedAnnotation, activationKey)
 }
 
 // OwnerWorkload sets a Workload controller OwnerReference (with BlockOwnerDeletion=false)

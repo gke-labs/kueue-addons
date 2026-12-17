@@ -208,7 +208,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	if staleCD := findStaleActivatedComputeDomain(cds, wl.ResourceVersion); staleCD != nil {
+	if staleCD := findStaleActivatedComputeDomain(cds, ComputeActivationKey(wl, &check)); staleCD != nil {
 		msg := fmt.Sprintf("Waiting for stale ComputeDomain %q teardown", staleCD.Name)
 		ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
 		if err != nil || !ok {
@@ -557,9 +557,11 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
 }
 
-// activateAndMarkReady stamps the ComputeDomain with the Workload's current ResourceVersion,
-// marks the AdmissionCheck Ready via SSA, and reports the wait time on confirmation.
-// It returns a Workload status 409 Conflict without re-stamping to avoid racing CleanupReconciler.
+// activateAndMarkReady stamps the ComputeDomain with the current admission-attempt
+// activation key, marks the AdmissionCheck Ready via SSA, and reports the wait time on
+// confirmation. On Workload status 409 Conflict it returns the error without clearing or
+// changing the key, so retries can resume Ready without recreating the ComputeDomain
+// unless the Workload's admission attempt changes.
 func (r *WorkloadReconciler) activateAndMarkReady(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -567,15 +569,16 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 	cd *nvv1beta1.ComputeDomain,
 	selectedPodSets []selectedPodSet,
 ) error {
-	if cd.Annotations[constants.ActivatedAnnotation] != wl.ResourceVersion {
+	activationKey := ComputeActivationKey(wl, &check)
+	if cd.Annotations[constants.ActivatedAnnotation] != activationKey {
 		cdBefore := cd.DeepCopy()
 		if cd.Annotations == nil {
 			cd.Annotations = make(map[string]string, 1)
 		}
-		// Record wl.ResourceVersion before marking Ready; applyCheckState enforces an
-		// optimistic lock on this exact version so cleanup can distinguish an in-flight
-		// activation from a stale ComputeDomain.
-		cd.Annotations[constants.ActivatedAnnotation] = wl.ResourceVersion
+		// Record the admission-attempt activation key before marking Ready so cleanup can
+		// distinguish an in-flight activation (even across unrelated Workload updates)
+		// from a ComputeDomain belonging to a prior admission attempt.
+		cd.Annotations[constants.ActivatedAnnotation] = activationKey
 		if err := r.client.Patch(
 			ctx,
 			cd,
@@ -701,9 +704,10 @@ func (r *WorkloadReconciler) applyCheckState(
 	wl *kueue.Workload,
 	check *kueueac.AdmissionCheckStateApplyConfiguration,
 ) (bool, error) {
-	// Keep WithResourceVersion(wl.ResourceVersion): it is the optimistic-lock partner
-	// to ActivatedAnnotation=<wl.ResourceVersion>, guaranteeing Ready cannot commit
-	// once the Workload moves past the version recorded on the ComputeDomain.
+	// Keep WithResourceVersion(wl.ResourceVersion) as an optimistic lock so a stale cache
+	// read cannot commit status after a concurrent eviction, eligibility change, or check
+	// removal. Benign concurrent updates fail with 409 Conflict and retry without
+	// invalidating a ComputeDomain whose activation key still matches.
 	wlApply := kueueac.Workload(wl.Name, wl.Namespace).
 		WithResourceVersion(wl.ResourceVersion).
 		WithStatus(kueueac.WorkloadStatus().
@@ -857,7 +861,7 @@ func computeDomainPredicate() predicate.TypedPredicate[*nvv1beta1.ComputeDomain]
 				return false
 			}
 			// Ignore ComputeDomain.Status.Nodes churn from dra-driver-nvidia-gpu on large jobs
-			// and our own activated="" -> "<rv>" write (which otherwise self-triggers a cache-skew
+			// and our own activated="" -> "<key>" write (which otherwise self-triggers a cache-skew
 			// reconcile before the Workload Ready status hits the informer cache).
 			oldActivated := oldCD.Annotations[constants.ActivatedAnnotation]
 			newActivated := newCD.Annotations[constants.ActivatedAnnotation]

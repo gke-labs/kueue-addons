@@ -218,6 +218,20 @@ func TestWorkloadReconciler(t *testing.T) {
 		wlWithoutQuotaReservedTime.Status.Conditions[i].LastTransitionTime = metav1.Time{}
 	}
 
+	baseActivationKey := ComputeActivationKey(baseWL.Clone().Obj(), &pendingCheck)
+	expiredCheckWL := baseWL.Clone().
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(expired).Obj()).
+		Obj()
+	expiredActivationKey := ComputeActivationKey(expiredCheckWL, &expiredCheckWL.Status.AdmissionChecks[0])
+	laterCheckWL := baseWL.Clone().
+		AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(now.Add(-4 * time.Second)).Obj()).
+		Obj()
+	laterActivationKey := ComputeActivationKey(laterCheckWL, &laterCheckWL.Status.AdmissionChecks[0])
+	noQuotaTimeActivationKey := ComputeActivationKey(
+		wlWithoutQuotaReservedTime,
+		&wlWithoutQuotaReservedTime.Status.AdmissionChecks[0],
+	)
+
 	testCases := map[string]workloadReconcilerTestCase{
 		"workload not found is ignored": {
 			requestKey:           types.NamespacedName{Namespace: testWorkloadNamespace, Name: "missing"},
@@ -519,11 +533,11 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
 			wantStatusApplyCount: 1,
 		},
-		"deleting ComputeDomain activated for current Workload ResourceVersion blocks new creation and keeps check Pending": {
+		"deleting ComputeDomain activated for current admission attempt blocks new creation and keeps check Pending": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
 			},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
@@ -534,7 +548,7 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
 			},
 			wantStatusApplyCount: 1,
 		},
@@ -787,7 +801,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			wantChecks:     []kueue.AdmissionCheckState{readyCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			wantEvents: []string{
 				"Normal ComputeDomainDeleted Deleted ComputeDomain train-newer",
@@ -1013,7 +1027,7 @@ func TestWorkloadReconciler(t *testing.T) {
 				},
 			},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			wantWriteOrder:         []string{testWriteOpPatchCD, testWriteOpApplyStatus},
 			wantStatusApplyCount:   1,
@@ -1024,16 +1038,16 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantWaitTimeCount:      1,
 			wantWaitTimeSum:        10,
 		},
-		"ComputeDomain already activated for current Workload ResourceVersion resumes markCheckReady without re-patching": {
+		"ComputeDomain already activated for current admission attempt resumes markCheckReady without re-patching": {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			wantChecks:     []kueue.AdmissionCheckState{readyCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			wantWriteOrder:        []string{testWriteOpApplyStatus},
 			wantStatusApplyCount:  1,
@@ -1042,31 +1056,82 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantWaitTimeCount:     1,
 			wantWaitTimeSum:       10,
 		},
-		"wait time starts at quota reservation when the check became Pending earlier": {
+		"ComputeDomain already activated resumes markCheckReady after benign Workload RV bump and other check update": {
 			workload: baseWL.Clone().
-				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(expired).Obj()).
+				ResourceVersion("105").
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadPodsReady,
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.WorkloadPodsReady,
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				AdmissionChecks(
+					pendingCheck,
+					utiltesting.MakeAdmissionCheckState(otherACName).
+						State(kueue.CheckStateReady).
+						LastTransitionTime(now).
+						Message("other ready").
+						Obj(),
+				).
 				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC, otherAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
+			},
+			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			wantChecks:     []kueue.AdmissionCheckState{readyCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
+			},
+			wantWriteOrder:        []string{testWriteOpApplyStatus},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(0),
+			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
+			wantWaitTimeCount:     1,
+			wantWaitTimeSum:       10,
+		},
+		"same-second eviction and re-admission marks ComputeDomain stale and blocks creation": {
+			workload: baseWL.Clone().
+				SchedulingStatsEviction(kueue.WorkloadEvictedByPreemption, "", 1).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
+			},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            `Waiting for stale ComputeDomain "` + testComputeDomainName + `" teardown`,
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
+			},
+			wantStatusApplyCount: 1,
+		},
+		"wait time starts at quota reservation when the check became Pending earlier": {
+			workload:        expiredCheckWL,
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
 			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			wantChecks:      []kueue.AdmissionCheckState{readyCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(expiredActivationKey).Obj(),
 			},
 			wantStatusApplyCount: 1,
 			wantWaitTimeCount:    1,
 			wantWaitTimeSum:      10,
 		},
 		"wait time starts at the check transition when the check became Pending after quota reservation": {
-			workload: baseWL.Clone().
-				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(now.Add(-4 * time.Second)).Obj()).
-				Obj(),
+			workload:        laterCheckWL,
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
 			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			wantChecks:      []kueue.AdmissionCheckState{readyCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(laterActivationKey).Obj(),
 			},
 			wantStatusApplyCount: 1,
 			wantWaitTimeCount:    1,
@@ -1079,7 +1144,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			wantChecks:      []kueue.AdmissionCheckState{readyCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(noQuotaTimeActivationKey).Obj(),
 			},
 			wantStatusApplyCount: 1,
 		},
@@ -1112,14 +1177,14 @@ func TestWorkloadReconciler(t *testing.T) {
 			workload:        baseWL.Clone().Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC},
 			computeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			claimTemplates: []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
 			statusApplyErr: errApplyConflict,
 			wantErr:        errApplyConflict,
 			wantChecks:     []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			wantWriteOrder:        []string{testWriteOpApplyStatus},
 			wantStatusApplyCount:  1,
@@ -1134,7 +1199,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantErr:         errApplyConflict,
 			wantChecks:      []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			wantWriteOrder:         []string{testWriteOpPatchCD, testWriteOpApplyStatus},
 			wantStatusApplyCount:   1,
@@ -1149,7 +1214,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			statusApplyErr:  errWorkloadNotFound,
 			wantChecks:      []kueue.AdmissionCheckState{pendingCheck},
 			wantComputeDomains: []*nvv1beta1.ComputeDomain{
-				baseCD.Clone().Activated("100").Obj(),
+				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
 			wantWriteOrder:         []string{testWriteOpPatchCD, testWriteOpApplyStatus},
 			wantStatusApplyCount:   1,
