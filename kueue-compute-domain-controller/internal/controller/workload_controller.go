@@ -56,9 +56,12 @@ import (
 )
 
 const (
-	defaultClaimTemplateTimeout = 30 * time.Second
-	maxCreateAttempts           = 5
-	maxFieldManagerLen          = 128
+	defaultClaimTemplateTimeout       = 30 * time.Second
+	defaultPendingTimeout             = 10 * time.Minute
+	retryBackoffBaseSeconds     int32 = 60
+	retryBackoffMaxSeconds      int32 = 3600
+	maxCreateAttempts                 = 5
+	maxFieldManagerLen                = 128
 
 	msgNoManagedResources       = "No PodSets request managed resources"
 	msgDuplicateAdmissionChecks = "Workload has multiple AdmissionChecks managed by " + constants.ControllerName + "; at most one is supported"
@@ -67,6 +70,8 @@ const (
 	eventActionValidateChecks           = "ValidateAdmissionChecks"
 	eventReasonClaimTemplateNotReady    = "ClaimTemplateNotReady"
 	eventActionWaitForClaimTemplate     = "WaitForClaimTemplate"
+	eventReasonPendingTimeout           = "AdmissionCheckPendingTimeout"
+	eventActionRetryCheck               = "RetryAdmissionCheck"
 
 	eventReasonComputeDomainCreated      = "ComputeDomainCreated"
 	eventReasonComputeDomainCreateFailed = "ComputeDomainCreateFailed"
@@ -85,6 +90,17 @@ func WithClaimTemplateTimeout(d time.Duration) WorkloadReconcilerOption {
 	return func(r *WorkloadReconciler) {
 		if d > 0 {
 			r.claimTemplateTimeout = d
+		}
+	}
+}
+
+// WithPendingTimeout sets how long a managed AdmissionCheck on a Workload with
+// reserved quota may remain Pending before transitioning to Retry.
+// A zero duration disables the timeout; negative values are ignored.
+func WithPendingTimeout(d time.Duration) WorkloadReconcilerOption {
+	return func(r *WorkloadReconciler) {
+		if d >= 0 {
+			r.pendingTimeout = d
 		}
 	}
 }
@@ -118,6 +134,7 @@ type WorkloadReconciler struct {
 	clock                clock.PassiveClock
 	randSuffix           func() string
 	claimTemplateTimeout time.Duration
+	pendingTimeout       time.Duration
 	roleTracker          *roletracker.RoleTracker
 }
 
@@ -139,6 +156,7 @@ func NewWorkloadReconciler(
 		clock:                clock.RealClock{},
 		randSuffix:           func() string { return rand.String(computeDomainSuffixLen) },
 		claimTemplateTimeout: defaultClaimTemplateTimeout,
+		pendingTimeout:       defaultPendingTimeout,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -189,15 +207,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		if err := r.deleteActiveUnactivatedComputeDomains(ctx, wl, cds, "unsupported-parameters"); err != nil {
 			return ctrl.Result{}, err
 		}
-		ok, err := r.updatePendingCheckMessage(ctx, wl, check, conditionMessageParametersNotSupported)
-		if err != nil || !ok {
-			return ctrl.Result{}, err
-		}
-		ctrl.LoggerFrom(ctx).V(3).Info(
-			"Keeping AdmissionCheck Pending because parameters are not supported",
-			"admissionCheck", check.Name,
-		)
-		return ctrl.Result{}, nil
+		return r.waitPendingOrRetry(ctx, wl, check, nil, conditionMessageParametersNotSupported)
 	}
 
 	log := ctrl.LoggerFrom(ctx)
@@ -210,12 +220,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	if staleCD := findStaleActivatedComputeDomain(cds, ComputeActivationKey(wl, &check)); staleCD != nil {
 		msg := fmt.Sprintf("Waiting for stale ComputeDomain %q teardown", staleCD.Name)
-		ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
-		if err != nil || !ok {
-			return ctrl.Result{}, err
-		}
-		log.V(3).Info("Delaying ComputeDomain creation until stale ComputeDomain is deleted", "computeDomain", staleCD.Name)
-		return ctrl.Result{}, nil
+		return r.waitPendingOrRetry(ctx, wl, check, cds, msg)
 	}
 
 	activeCDs, deletingCD := partitionCurrentComputeDomains(cds)
@@ -244,10 +249,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if deletingCD != nil {
 		msg := fmt.Sprintf("Waiting for deleting ComputeDomain %q to finish", deletingCD.Name)
-		if _, err := r.updatePendingCheckMessage(ctx, wl, check, msg); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
+		return r.waitPendingOrRetry(ctx, wl, check, cds, msg)
 	}
 
 	// The cache can miss a ComputeDomain that this reconciler just created.
@@ -257,9 +259,19 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 	if len(uncachedCDs) > 0 {
+		remaining, hasTimeout := r.pendingRemaining(wl, check)
+		if hasTimeout && remaining <= 0 {
+			msg := fmt.Sprintf("Waiting for ComputeDomain %q to appear in cache", uncachedCDs[0].Name)
+			return r.retryPendingCheck(ctx, wl, check, uncachedCDs, msg)
+		}
 		log.V(3).Info("ComputeDomain already exists in API server before cache sync, deferring creation", "computeDomain", uncachedCDs[0].Name)
 		// The watch event triggers the next reconcile. claimTemplateTimeout is a fallback.
-		return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
+		return ctrl.Result{RequeueAfter: capRequeueAfter(r.claimTemplateTimeout, remaining, hasTimeout)}, nil
+	}
+
+	remaining, hasTimeout := r.pendingRemaining(wl, check)
+	if hasTimeout && remaining <= 0 {
+		return r.retryPendingCheck(ctx, wl, check, nil, "Waiting to create ComputeDomain")
 	}
 
 	cd, err := r.createComputeDomain(ctx, wl)
@@ -272,7 +284,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			return ctrl.Result{}, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
+	return ctrl.Result{RequeueAfter: capRequeueAfter(r.claimTemplateTimeout, remaining, hasTimeout)}, nil
 }
 
 func (r *WorkloadReconciler) deleteActiveUnactivatedComputeDomains(
@@ -291,9 +303,9 @@ func (r *WorkloadReconciler) deleteActiveUnactivatedComputeDomains(
 	return deleteActiveComputeDomains(ctx, r.client, r.recorder, wl, unactivated, reason, r.roleTracker)
 }
 
-// handleDuplicateChecks removes unactivated ComputeDomains for wl and keeps all Pending
-// owned checks Pending with a diagnostic message and Warning event when a Workload references
-// more than one managed AdmissionCheck.
+// handleDuplicateChecks removes unactivated ComputeDomains for wl and transitions all
+// Pending owned checks to Rejected with a diagnostic message and Warning event when a
+// Workload references more than one managed AdmissionCheck.
 func (r *WorkloadReconciler) handleDuplicateChecks(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -307,51 +319,48 @@ func (r *WorkloadReconciler) handleDuplicateChecks(
 		return err
 	}
 
-	var toUpdate []ownedAdmissionCheck
+	now := metav1.NewTime(r.clock.Now())
+	var appliedAny bool
+	var applyErr error
 	for i := range ownedChecks {
 		check := ownedChecks[i].state
-		if check.State == kueue.CheckStatePending && check.Message != msgDuplicateAdmissionChecks {
-			toUpdate = append(toUpdate, ownedChecks[i])
-		}
-	}
-	if len(toUpdate) == 0 {
-		return nil
-	}
-
-	now := metav1.NewTime(r.clock.Now())
-	for i := range toUpdate {
-		check := toUpdate[i].state
-		transitionTime := check.LastTransitionTime
-		if transitionTime.IsZero() {
-			transitionTime = now
+		if check.State != kueue.CheckStatePending {
+			continue
 		}
 		checkApply := kueueac.AdmissionCheckState().
 			WithName(check.Name).
-			WithState(kueue.CheckStatePending).
-			WithLastTransitionTime(transitionTime).
+			WithState(kueue.CheckStateRejected).
+			WithLastTransitionTime(now).
 			WithMessage(msgDuplicateAdmissionChecks)
 		applied, err := r.applyCheckState(ctx, wl, checkApply)
-		if err != nil || !applied {
-			return err
+		if err != nil {
+			applyErr = err
+			break
+		}
+		if !applied {
+			break
+		}
+		appliedAny = true
+	}
+	if appliedAny {
+		ctrl.LoggerFrom(ctx).V(3).Info(
+			"Rejected duplicate AdmissionChecks",
+			"admissionCheckCount", len(ownedChecks),
+		)
+		if r.recorder != nil {
+			r.recorder.Eventf(
+				wl,
+				nil,
+				corev1.EventTypeWarning,
+				eventReasonDuplicateAdmissionChecks,
+				eventActionValidateChecks,
+				"Workload has %d AdmissionChecks managed by %s; at most one is supported",
+				len(ownedChecks),
+				constants.ControllerName,
+			)
 		}
 	}
-	ctrl.LoggerFrom(ctx).V(3).Info(
-		"Keeping duplicate AdmissionChecks Pending",
-		"admissionCheckCount", len(ownedChecks),
-	)
-	if r.recorder != nil {
-		r.recorder.Eventf(
-			wl,
-			nil,
-			corev1.EventTypeWarning,
-			eventReasonDuplicateAdmissionChecks,
-			eventActionValidateChecks,
-			"Workload has %d AdmissionChecks managed by %s; at most one is supported",
-			len(ownedChecks),
-			constants.ControllerName,
-		)
-	}
-	return nil
+	return applyErr
 }
 
 // createComputeDomain creates a ComputeDomain for wl.
@@ -465,10 +474,14 @@ func (r *WorkloadReconciler) reconcileClaimTemplate(
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("getting ResourceClaimTemplate %q: %w", cd.Name, err)
 		}
-		if age < r.claimTemplateTimeout {
-			return ctrl.Result{RequeueAfter: r.claimTemplateTimeout - age}, nil
+		remaining, hasTimeout := r.pendingRemaining(wl, check)
+		if hasTimeout && remaining <= 0 {
+			return r.retryPendingCheck(ctx, wl, check, []nvv1beta1.ComputeDomain{*cd}, claimTemplateNotReadyMessage(cd.Name))
 		}
-		return r.handleMissingClaimTemplate(ctx, wl, check, cd)
+		if age < r.claimTemplateTimeout {
+			return ctrl.Result{RequeueAfter: capRequeueAfter(r.claimTemplateTimeout-age, remaining, hasTimeout)}, nil
+		}
+		return r.handleMissingClaimTemplate(ctx, wl, check, cd, remaining, hasTimeout)
 	}
 
 	rctUID := rct.Labels[constants.DriverComputeDomainLabel]
@@ -523,8 +536,13 @@ func (r *WorkloadReconciler) getClaimTemplate(
 	return rct, nil
 }
 
+func claimTemplateNotReadyMessage(cdName string) string {
+	return fmt.Sprintf("ResourceClaimTemplate %q for ComputeDomain %q has not been created yet", cdName, cdName)
+}
+
 // handleMissingClaimTemplate updates the Pending check message, emits a Warning event
-// once per message change, and requeues after claimTemplateTimeout.
+// once per message change, and requeues after claimTemplateTimeout (capped by the
+// remaining pending timeout when enabled).
 // If the status write did not apply (Workload deleted or 409 Conflict), it keeps the
 // fallback timer without emitting an event.
 func (r *WorkloadReconciler) handleMissingClaimTemplate(
@@ -532,15 +550,18 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 	wl *kueue.Workload,
 	check kueue.AdmissionCheckState,
 	cd *nvv1beta1.ComputeDomain,
+	remaining time.Duration,
+	hasTimeout bool,
 ) (ctrl.Result, error) {
-	msg := fmt.Sprintf("ResourceClaimTemplate %q for ComputeDomain %q has not been created yet", cd.Name, cd.Name)
+	msg := claimTemplateNotReadyMessage(cd.Name)
 	changed := check.Message != msg
 	ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	requeueAfter := capRequeueAfter(r.claimTemplateTimeout, remaining, hasTimeout)
 	if !ok {
-		return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	if changed && r.recorder != nil {
 		r.recorder.Eventf(
@@ -554,7 +575,7 @@ func (r *WorkloadReconciler) handleMissingClaimTemplate(
 		)
 	}
 	ctrl.LoggerFrom(ctx).V(3).Info("ResourceClaimTemplate still missing for ComputeDomain", "computeDomain", cd.Name)
-	return ctrl.Result{RequeueAfter: r.claimTemplateTimeout}, nil
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // activateAndMarkReady stamps the ComputeDomain with the current admission-attempt
@@ -618,17 +639,140 @@ func (r *WorkloadReconciler) activateAndMarkReady(
 	return nil
 }
 
-// reportAdmissionCheckWaitTime reports how long check waited before it became Ready.
-// The wait starts at the later of the QuotaReserved and check LastTransitionTime, so it excludes queue time.
-// If the QuotaReserved condition has no LastTransitionTime, it reports nothing.
-func (r *WorkloadReconciler) reportAdmissionCheckWaitTime(wl *kueue.Workload, check kueue.AdmissionCheckState) {
+// pendingWaitStart returns the later of the QuotaReserved and check LastTransitionTime
+// so elapsed time excludes queue time before quota reservation.
+// It returns ok=false when the QuotaReserved condition has no transition time.
+func pendingWaitStart(wl *kueue.Workload, check kueue.AdmissionCheckState) (metav1.Time, bool) {
 	quotaReserved := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 	if quotaReserved == nil || quotaReserved.LastTransitionTime.IsZero() {
-		return
+		return metav1.Time{}, false
 	}
 	start := quotaReserved.LastTransitionTime
 	if start.Before(&check.LastTransitionTime) {
 		start = check.LastTransitionTime
+	}
+	return start, true
+}
+
+// pendingRemaining returns the remaining duration before check reaches pendingTimeout.
+// It returns ok=false when the timeout is disabled or the start time is unknown.
+// A non-positive duration with ok=true means the timeout has expired.
+func (r *WorkloadReconciler) pendingRemaining(wl *kueue.Workload, check kueue.AdmissionCheckState) (time.Duration, bool) {
+	if r.pendingTimeout <= 0 {
+		return 0, false
+	}
+	start, ok := pendingWaitStart(wl, check)
+	if !ok {
+		return 0, false
+	}
+	elapsed := max(r.clock.Since(start.Time), 0)
+	return r.pendingTimeout - elapsed, true
+}
+
+func capRequeueAfter(delay, remaining time.Duration, hasTimeout bool) time.Duration {
+	if !hasTimeout {
+		return delay
+	}
+	if delay <= 0 || remaining < delay {
+		return remaining
+	}
+	return delay
+}
+
+// retryRequeueAfterSeconds returns a bounded exponential backoff (60s * 2^retryCount,
+// capped at 3600s) for RequeueAfterSeconds on Retry transitions.
+func retryRequeueAfterSeconds(retryCount *int32) int32 {
+	count := max(ptr.Deref(retryCount, 0), 0)
+	delay := retryBackoffBaseSeconds
+	for range count {
+		if delay >= retryBackoffMaxSeconds/2 {
+			return retryBackoffMaxSeconds
+		}
+		delay *= 2
+	}
+	return delay
+}
+
+// waitPendingOrRetry keeps check Pending with msg and schedules a requeue at the pending
+// deadline, or transitions check to Retry once pendingTimeout has elapsed.
+func (r *WorkloadReconciler) waitPendingOrRetry(
+	ctx context.Context,
+	wl *kueue.Workload,
+	check kueue.AdmissionCheckState,
+	cds []nvv1beta1.ComputeDomain,
+	msg string,
+) (ctrl.Result, error) {
+	remaining, hasTimeout := r.pendingRemaining(wl, check)
+	if hasTimeout && remaining <= 0 {
+		return r.retryPendingCheck(ctx, wl, check, cds, msg)
+	}
+	ok, err := r.updatePendingCheckMessage(ctx, wl, check, msg)
+	if err != nil || !ok {
+		return ctrl.Result{}, err
+	}
+	ctrl.LoggerFrom(ctx).V(3).Info(
+		"Keeping AdmissionCheck Pending",
+		"admissionCheck", check.Name,
+		"reason", msg,
+	)
+	if hasTimeout {
+		return ctrl.Result{RequeueAfter: remaining}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
+// retryPendingCheck deletes any active unactivated ComputeDomains for wl and transitions
+// check to Retry with bounded exponential backoff. Activated ComputeDomains remain for
+// CleanupReconciler so active-pod teardown still runs.
+func (r *WorkloadReconciler) retryPendingCheck(
+	ctx context.Context,
+	wl *kueue.Workload,
+	check kueue.AdmissionCheckState,
+	cds []nvv1beta1.ComputeDomain,
+	reason string,
+) (ctrl.Result, error) {
+	if err := r.deleteActiveUnactivatedComputeDomains(ctx, wl, cds, "pending-timeout"); err != nil {
+		return ctrl.Result{}, err
+	}
+	msg := fmt.Sprintf("Timed out after %s: %s", r.pendingTimeout, reason)
+	requeueAfter := retryRequeueAfterSeconds(check.RetryCount)
+	checkApply := kueueac.AdmissionCheckState().
+		WithName(check.Name).
+		WithState(kueue.CheckStateRetry).
+		WithLastTransitionTime(metav1.NewTime(r.clock.Now())).
+		WithMessage(msg).
+		WithRequeueAfterSeconds(requeueAfter)
+	applied, err := r.applyCheckState(ctx, wl, checkApply)
+	if err != nil || !applied {
+		return ctrl.Result{}, err
+	}
+	ctrl.LoggerFrom(ctx).V(3).Info(
+		"Marked AdmissionCheck Retry after pending timeout",
+		"admissionCheck", check.Name,
+		"pendingTimeout", r.pendingTimeout,
+		"requeueAfterSeconds", requeueAfter,
+	)
+	if r.recorder != nil {
+		r.recorder.Eventf(
+			wl,
+			nil,
+			corev1.EventTypeWarning,
+			eventReasonPendingTimeout,
+			eventActionRetryCheck,
+			"%s",
+			api.TruncateEventMessage(msg),
+		)
+	}
+	return ctrl.Result{}, nil
+}
+
+// reportAdmissionCheckWaitTime reports how long check waited before it became Ready.
+// The wait starts at the later of the QuotaReserved and check LastTransitionTime, so it excludes queue time.
+// If the QuotaReserved condition has no LastTransitionTime, it reports nothing.
+func (r *WorkloadReconciler) reportAdmissionCheckWaitTime(wl *kueue.Workload, check kueue.AdmissionCheckState) {
+	start, ok := pendingWaitStart(wl, check)
+	if !ok {
+		return
 	}
 	metrics.ReportAdmissionCheckWaitTime(r.clock.Since(start.Time), r.roleTracker)
 }

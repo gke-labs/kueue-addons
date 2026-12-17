@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -87,6 +88,7 @@ type workloadReconcilerTestCase struct {
 	claimTemplates              []*resourcev1.ResourceClaimTemplate
 	apiReaderOnlyTemplates      []*resourcev1.ResourceClaimTemplate
 	managedResources            sets.Set[corev1.ResourceName]
+	pendingTimeout              *time.Duration
 	suffixes                    []string
 	cdCreateErr                 error
 	cdDeleteErr                 error
@@ -116,6 +118,9 @@ func TestWorkloadReconciler(t *testing.T) {
 	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	earlier := now.Add(-10 * time.Second)
 	expired := now.Add(-45 * time.Second)
+	pendingTimedOut := now.Add(-defaultPendingTimeout)
+	pendingNearExpiry := now.Add(-defaultPendingTimeout + 5*time.Second)
+	defaultPendingRemaining := defaultPendingTimeout - 10*time.Second
 	transitionTime := metav1.NewTime(earlier)
 
 	errCreateFailed := errors.New("computedomain create failed")
@@ -303,7 +308,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			wantStatusApplyCount: 0,
 		},
-		"duplicate managed admission checks stay Pending with message and emit Warning event": {
+		"duplicate managed admission checks reject Pending checks with message and emit Warning event": {
 			workload: baseWL.Clone().
 				AdmissionChecks(pendingCheck, pendingCheck2, otherCheck).
 				Obj(),
@@ -313,8 +318,8 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName2,
-					State:              kueue.CheckStatePending,
-					LastTransitionTime: transitionTime,
+					State:              kueue.CheckStateRejected,
+					LastTransitionTime: metav1.NewTime(now),
 					Message:            msgDuplicateAdmissionChecks,
 				},
 			},
@@ -341,8 +346,8 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName2,
-					State:              kueue.CheckStatePending,
-					LastTransitionTime: transitionTime,
+					State:              kueue.CheckStateRejected,
+					LastTransitionTime: metav1.NewTime(now),
 					Message:            msgDuplicateAdmissionChecks,
 				},
 			},
@@ -362,29 +367,23 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantFieldOwners:       []string{checkFieldOwner(testACName), checkFieldOwner(testACName2)},
 			wantCounters:          computeDomainCounters{DeletedSuccess: 1},
 		},
-		"duplicate managed admission checks with one drifted message re-applies only drifted check": {
+		"duplicate managed admission checks with one already Rejected rejects only remaining Pending check": {
 			workload: baseWL.Clone().
 				AdmissionChecks(
-					kueue.AdmissionCheckState{
-						Name:               testACName,
-						State:              kueue.CheckStatePending,
-						LastTransitionTime: transitionTime,
-						Message:            "overwritten externally",
-					},
-					kueue.AdmissionCheckState{
-						Name:               testACName2,
-						State:              kueue.CheckStatePending,
-						LastTransitionTime: transitionTime,
-						Message:            msgDuplicateAdmissionChecks,
-					},
+					pendingCheck,
+					utiltesting.MakeAdmissionCheckState(testACName2).
+						State(kueue.CheckStateRejected).
+						LastTransitionTime(earlier).
+						Message(msgDuplicateAdmissionChecks).
+						Obj(),
 				).
 				Obj(),
 			admissionChecks: []*kueue.AdmissionCheck{managedAC, managedAC2},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
-					State:              kueue.CheckStatePending,
-					LastTransitionTime: transitionTime,
+					State:              kueue.CheckStateRejected,
+					LastTransitionTime: metav1.NewTime(now),
 					Message:            msgDuplicateAdmissionChecks,
 				},
 			},
@@ -395,37 +394,37 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
 			wantFieldOwners:       []string{checkFieldOwner(testACName)},
 		},
-		"duplicate managed admission checks already carrying error message perform zero writes": {
+		"duplicate managed admission checks already Rejected perform zero writes": {
 			workload: baseWL.Clone().
 				AdmissionChecks(
-					kueue.AdmissionCheckState{
-						Name:               testACName,
-						State:              kueue.CheckStatePending,
-						LastTransitionTime: transitionTime,
-						Message:            msgDuplicateAdmissionChecks,
-					},
-					kueue.AdmissionCheckState{
-						Name:               testACName2,
-						State:              kueue.CheckStatePending,
-						LastTransitionTime: transitionTime,
-						Message:            msgDuplicateAdmissionChecks,
-					},
+					utiltesting.MakeAdmissionCheckState(testACName).
+						State(kueue.CheckStateRejected).
+						LastTransitionTime(earlier).
+						Message(msgDuplicateAdmissionChecks).
+						Obj(),
+					utiltesting.MakeAdmissionCheckState(testACName2).
+						State(kueue.CheckStateRejected).
+						LastTransitionTime(earlier).
+						Message(msgDuplicateAdmissionChecks).
+						Obj(),
+					otherCheck,
 				).
 				Obj(),
-			admissionChecks: []*kueue.AdmissionCheck{managedAC, managedAC2},
+			admissionChecks: []*kueue.AdmissionCheck{managedAC, managedAC2, otherAC},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
-					State:              kueue.CheckStatePending,
+					State:              kueue.CheckStateRejected,
 					LastTransitionTime: transitionTime,
 					Message:            msgDuplicateAdmissionChecks,
 				},
 				{
 					Name:               testACName2,
-					State:              kueue.CheckStatePending,
+					State:              kueue.CheckStateRejected,
 					LastTransitionTime: transitionTime,
 					Message:            msgDuplicateAdmissionChecks,
 				},
+				otherCheck,
 			},
 			wantStatusApplyCount: 0,
 		},
@@ -508,6 +507,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			computeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated("99").Obj(),
 			},
+			wantResult: ctrl.Result{RequeueAfter: defaultPendingRemaining},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
@@ -539,6 +539,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			computeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated(baseActivationKey).Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
 			},
+			wantResult: ctrl.Result{RequeueAfter: defaultPendingRemaining},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
@@ -558,6 +559,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			computeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
 			},
+			wantResult: ctrl.Result{RequeueAfter: defaultPendingRemaining},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
@@ -957,6 +959,7 @@ func TestWorkloadReconciler(t *testing.T) {
 					Obj(),
 			},
 			computeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantResult:     ctrl.Result{RequeueAfter: defaultPendingRemaining},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
@@ -1098,6 +1101,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			computeDomains: []*nvv1beta1.ComputeDomain{
 				baseCD.Clone().Activated(baseActivationKey).Obj(),
 			},
+			wantResult: ctrl.Result{RequeueAfter: defaultPendingRemaining},
 			wantChecks: []kueue.AdmissionCheckState{
 				{
 					Name:               testACName,
@@ -1220,6 +1224,347 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:   1,
 			wantAPIReaderListCount: new(0),
 			wantCDPatchHasRV:       true,
+		},
+		"missing ResourceClaimTemplate after pending timeout deletes unactivated ComputeDomain and marks Retry": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().CreationTimestamp(expired).Obj()},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             "Timed out after 10m0s: " + claimTemplateNotReadyMessage(testComputeDomainName),
+					RequeueAfterSeconds: new(retryBackoffBaseSeconds),
+				},
+			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
+				"Warning AdmissionCheckPendingTimeout Timed out after 10m0s: " + claimTemplateNotReadyMessage(testComputeDomainName),
+			},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(1),
+			wantCounters:          computeDomainCounters{DeletedSuccess: 1},
+		},
+		"missing ResourceClaimTemplate before claim template timeout still retries when pending timeout elapsed": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             "Timed out after 10m0s: " + claimTemplateNotReadyMessage(testComputeDomainName),
+					RequeueAfterSeconds: new(retryBackoffBaseSeconds),
+				},
+			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
+				"Warning AdmissionCheckPendingTimeout Timed out after 10m0s: " + claimTemplateNotReadyMessage(testComputeDomainName),
+			},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(0),
+			wantCounters:          computeDomainCounters{DeletedSuccess: 1},
+		},
+		"missing ResourceClaimTemplate clamps requeue to remaining pending timeout": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingNearExpiry).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingNearExpiry).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().CreationTimestamp(expired).Obj()},
+			wantResult:      ctrl.Result{RequeueAfter: 5 * time.Second},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: metav1.NewTime(pendingNearExpiry),
+					Message:            claimTemplateNotReadyMessage(testComputeDomainName),
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().CreationTimestamp(expired).Obj()},
+			wantEvents: []string{
+				"Warning ClaimTemplateNotReady " + claimTemplateNotReadyMessage(testComputeDomainName),
+			},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(1),
+		},
+		"missing ResourceClaimTemplate delete error on pending timeout keeps check Pending": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().CreationTimestamp(expired).Obj()},
+			cdDeleteErr:     errDeleteFailed,
+			wantErr:         errDeleteFailed,
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: metav1.NewTime(pendingTimedOut),
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().CreationTimestamp(expired).Obj()},
+			wantEvents: []string{
+				"Warning ComputeDomainDeleteFailed Failed to delete ComputeDomain " + testComputeDomainName + ": " + errDeleteFailed.Error(),
+			},
+			wantStatusApplyCount:  0,
+			wantAPIReaderGetCount: new(1),
+			wantCounters:          computeDomainCounters{DeletedError: 1},
+		},
+		"stale activated ComputeDomain after pending timeout preserves ComputeDomain and marks Retry with backoff": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).RetryCount(1).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             `Timed out after 10m0s: Waiting for stale ComputeDomain "` + testComputeDomainName + `" teardown`,
+					RequeueAfterSeconds: new(int32(120)),
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
+			wantEvents: []string{
+				`Warning AdmissionCheckPendingTimeout Timed out after 10m0s: Waiting for stale ComputeDomain "` + testComputeDomainName + `" teardown`,
+			},
+			wantStatusApplyCount: 1,
+		},
+		"deleting ComputeDomain after pending timeout preserves ComputeDomain and marks Retry": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
+			},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             `Timed out after 10m0s: Waiting for deleting ComputeDomain "` + testComputeDomainName + `" to finish`,
+					RequeueAfterSeconds: new(retryBackoffBaseSeconds),
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Finalizers(constants.DriverComputeDomainLabel).DeletionTimestamp(earlier).Obj(),
+			},
+			wantEvents: []string{
+				`Warning AdmissionCheckPendingTimeout Timed out after 10m0s: Waiting for deleting ComputeDomain "` + testComputeDomainName + `" to finish`,
+			},
+			wantStatusApplyCount: 1,
+		},
+		"unsupported parameters after pending timeout marks Retry": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{
+				utiltesting.MakeAdmissionCheck(string(testACName)).
+					ControllerName(constants.ControllerName).
+					Parameters("example.io", "Config", "unsupported").
+					Obj(),
+			},
+			computeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             "Timed out after 10m0s: " + conditionMessageParametersNotSupported,
+					RequeueAfterSeconds: new(retryBackoffBaseSeconds),
+				},
+			},
+			wantEvents: []string{
+				"Normal ComputeDomainDeleted Deleted ComputeDomain " + testComputeDomainName,
+				"Warning AdmissionCheckPendingTimeout Timed out after 10m0s: " + conditionMessageParametersNotSupported,
+			},
+			wantStatusApplyCount: 1,
+			wantCounters:         computeDomainCounters{DeletedSuccess: 1},
+		},
+		"pending timeout elapsed before ComputeDomain creation skips creation and marks Retry": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             "Timed out after 10m0s: Waiting to create ComputeDomain",
+					RequeueAfterSeconds: new(retryBackoffBaseSeconds),
+				},
+			},
+			wantEvents: []string{
+				"Warning AdmissionCheckPendingTimeout Timed out after 10m0s: Waiting to create ComputeDomain",
+			},
+			wantStatusApplyCount: 1,
+		},
+		"pending timeout uses later of QuotaReserved and check LastTransitionTime": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(pendingCheck).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
+			wantResult:      ctrl.Result{RequeueAfter: defaultPendingRemaining},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: transitionTime,
+					Message:            `Waiting for stale ComputeDomain "` + testComputeDomainName + `" teardown`,
+				},
+			},
+			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
+			wantStatusApplyCount: 1,
+		},
+		"pending timeout elapsed when ResourceClaimTemplate is ready still marks Ready": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			claimTemplates:  []*resourcev1.ResourceClaimTemplate{baseRCT.Clone().Obj()},
+			wantChecks:      []kueue.AdmissionCheckState{readyCheck},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().Activated(ComputeActivationKey(
+					baseWL.Clone().
+						RemoveCondition(kueue.WorkloadQuotaReserved).
+						ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+						AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+						Obj(),
+					&kueue.AdmissionCheckState{
+						Name:               testACName,
+						State:              kueue.CheckStatePending,
+						LastTransitionTime: metav1.NewTime(pendingTimedOut),
+					},
+				)).Obj(),
+			},
+			wantStatusApplyCount: 1,
+			wantWaitTimeCount:    1,
+			wantWaitTimeSum:      defaultPendingTimeout.Seconds(),
+		},
+		"missing ResourceClaimTemplate after pending timeout keeps activated ComputeDomain": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().CreationTimestamp(expired).Activated(ComputeActivationKey(
+					baseWL.Clone().
+						RemoveCondition(kueue.WorkloadQuotaReserved).
+						ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+						AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+						Obj(),
+					&kueue.AdmissionCheckState{
+						Name:               testACName,
+						State:              kueue.CheckStatePending,
+						LastTransitionTime: metav1.NewTime(pendingTimedOut),
+					},
+				)).Obj(),
+			},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             "Timed out after 10m0s: " + claimTemplateNotReadyMessage(testComputeDomainName),
+					RequeueAfterSeconds: new(retryBackoffBaseSeconds),
+				},
+			},
+			wantComputeDomains: []*nvv1beta1.ComputeDomain{
+				baseCD.Clone().CreationTimestamp(expired).Activated(ComputeActivationKey(
+					baseWL.Clone().
+						RemoveCondition(kueue.WorkloadQuotaReserved).
+						ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+						AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+						Obj(),
+					&kueue.AdmissionCheckState{
+						Name:               testACName,
+						State:              kueue.CheckStatePending,
+						LastTransitionTime: metav1.NewTime(pendingTimedOut),
+					},
+				)).Obj(),
+			},
+			wantEvents: []string{
+				"Warning AdmissionCheckPendingTimeout Timed out after 10m0s: " + claimTemplateNotReadyMessage(testComputeDomainName),
+			},
+			wantStatusApplyCount:  1,
+			wantAPIReaderGetCount: new(1),
+		},
+		"uncached ComputeDomain after pending timeout marks Retry": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks:             []*kueue.AdmissionCheck{managedAC},
+			apiReaderOnlyComputeDomains: []*nvv1beta1.ComputeDomain{baseCD.Clone().Obj()},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:                testACName,
+					State:               kueue.CheckStateRetry,
+					LastTransitionTime:  metav1.NewTime(now),
+					Message:             `Timed out after 10m0s: Waiting for ComputeDomain "` + testComputeDomainName + `" to appear in cache`,
+					RequeueAfterSeconds: new(retryBackoffBaseSeconds),
+				},
+			},
+			wantEvents: []string{
+				`Warning AdmissionCheckPendingTimeout Timed out after 10m0s: Waiting for ComputeDomain "` + testComputeDomainName + `" to appear in cache`,
+			},
+			wantStatusApplyCount:   1,
+			wantAPIReaderListCount: new(1),
+		},
+		"pending timeout disabled keeps stale ComputeDomain Pending without requeue": {
+			workload: baseWL.Clone().
+				RemoveCondition(kueue.WorkloadQuotaReserved).
+				ReserveQuotaAt(utiltesting.MakeAdmission("cq").PodSet(testWorkersPodSet, 2).Obj(), pendingTimedOut).
+				AdmissionChecks(utiltesting.MakeAdmissionCheckState(testACName).LastTransitionTime(pendingTimedOut).Obj()).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC},
+			computeDomains:  []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
+			pendingTimeout:  new(time.Duration(0)),
+			wantResult:      ctrl.Result{},
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: metav1.NewTime(pendingTimedOut),
+					Message:            `Waiting for stale ComputeDomain "` + testComputeDomainName + `" teardown`,
+				},
+			},
+			wantComputeDomains:   []*nvv1beta1.ComputeDomain{baseCD.Clone().Activated("99").Obj()},
+			wantStatusApplyCount: 1,
 		},
 	}
 
@@ -1487,6 +1832,9 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 		withClock(testingclock.NewFakePassiveClock(now)),
 		// A role that is not the default shows that the role tracker reaches the metrics.
 		WithRoleTracker(roletracker.NewFakeRoleTracker(roletracker.RoleLeader)),
+	}
+	if tc.pendingTimeout != nil {
+		opts = append(opts, WithPendingTimeout(*tc.pendingTimeout))
 	}
 	if len(tc.suffixes) > 0 {
 		opts = append(opts, withRandSuffix(func() string {
@@ -2342,5 +2690,29 @@ func TestMapAdmissionCheckToWorkloads(t *testing.T) {
 	}
 	if diff := cmp.Diff([]reconcile.Request(nil), r.mapAdmissionCheckToWorkloads(t.Context(), nil)); diff != "" {
 		t.Errorf("mapAdmissionCheckToWorkloads(nil) mismatch (-want,+got):\n%s", diff)
+	}
+}
+
+func TestRetryRequeueAfterSeconds(t *testing.T) {
+	testCases := map[string]struct {
+		retryCount *int32
+		want       int32
+	}{
+		"nil":      {retryCount: nil, want: 60},
+		"negative": {retryCount: new(int32(-1)), want: 60},
+		"zero":     {retryCount: new(int32(0)), want: 60},
+		"one":      {retryCount: new(int32(1)), want: 120},
+		"two":      {retryCount: new(int32(2)), want: 240},
+		"five":     {retryCount: new(int32(5)), want: 1920},
+		"six":      {retryCount: new(int32(6)), want: 3600},
+		"maxInt32": {retryCount: new(int32(math.MaxInt32)), want: 3600},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, retryRequeueAfterSeconds(tc.retryCount)); diff != "" {
+				t.Errorf("retryRequeueAfterSeconds() mismatch (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
