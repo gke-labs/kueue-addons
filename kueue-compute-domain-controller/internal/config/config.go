@@ -38,6 +38,10 @@ const (
 	minTeardownTimeout     = time.Duration(0)
 	maxTeardownTimeout     = time.Hour
 
+	defaultPendingTimeout = 10 * time.Minute
+	minPendingTimeout     = time.Minute
+	maxPendingTimeout     = 24 * time.Hour
+
 	defaultCleanupResyncPeriod = 10 * time.Minute
 	minCleanupResyncPeriod     = time.Minute
 	maxCleanupResyncPeriod     = 24 * time.Hour
@@ -55,6 +59,7 @@ const (
 var (
 	errInvalidManagedResources        = errors.New("invalid --managed-resources")
 	errInvalidTeardownTimeout         = errors.New("invalid --teardown-timeout")
+	errInvalidPendingTimeout          = errors.New("invalid --pending-timeout")
 	errInvalidCleanupResyncPeriod     = errors.New("invalid --cleanup-resync-period")
 	errInvalidWebhookPort             = errors.New("invalid --webhook-port")
 	errInvalidInternalCertNamespace   = errors.New("invalid --internal-cert-namespace")
@@ -100,6 +105,11 @@ type Config struct {
 	// owned ComputeDomain after its Workload is deleted.
 	TeardownTimeout time.Duration
 
+	// PendingTimeout is the maximum duration a managed AdmissionCheck on a Workload with
+	// reserved quota may remain Pending before transitioning to Retry. Zero disables the
+	// timeout.
+	PendingTimeout time.Duration
+
 	// CleanupResyncPeriod is the periodic resync interval for managed ComputeDomain objects.
 	CleanupResyncPeriod time.Duration
 
@@ -115,6 +125,7 @@ func New() *Config {
 	return &Config{
 		managedResourcesRaw: defaultManagedResources,
 		TeardownTimeout:     defaultTeardownTimeout,
+		PendingTimeout:      defaultPendingTimeout,
 		CleanupResyncPeriod: defaultCleanupResyncPeriod,
 		WebhookPort:         defaultWebhookPort,
 		InternalCertManagement: InternalCertManagement{
@@ -143,6 +154,14 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"Maximum wait for workload pods to stop before the controller deletes a stale ComputeDomain (0s to 1h). "+
 			"Set to 0s to skip the active-pod check and delete immediately. "+
 			"Does not apply when Kubernetes garbage collection deletes the owned ComputeDomain on Workload deletion.",
+	)
+	fs.DurationVar(
+		&c.PendingTimeout,
+		"pending-timeout",
+		c.PendingTimeout,
+		"Maximum wait for a reserved Workload AdmissionCheck to remain Pending before transitioning to Retry "+
+			"(0s to disable, or 1m to 24h). "+
+			"When non-zero, set this to at least --teardown-timeout so active-pod teardown can finish before Retry.",
 	)
 	fs.DurationVar(
 		&c.CleanupResyncPeriod,
@@ -206,6 +225,16 @@ func (c *Config) Validate() error {
 			minTeardownTimeout,
 			maxTeardownTimeout,
 			c.TeardownTimeout,
+		))
+	}
+
+	if c.PendingTimeout != 0 && (c.PendingTimeout < minPendingTimeout || c.PendingTimeout > maxPendingTimeout) {
+		allErrs = append(allErrs, fmt.Errorf(
+			"%w: must be 0s or between %s and %s, got %s",
+			errInvalidPendingTimeout,
+			minPendingTimeout,
+			maxPendingTimeout,
+			c.PendingTimeout,
 		))
 	}
 

@@ -28,6 +28,7 @@ When a Kueue `ClusterQueue` attaches an `AdmissionCheck` handled by `kueue-addon
 | :--- | :--- | :--- |
 | `--managed-resources` | `nvidia.com/gpu` | Comma-separated list of 1 to 8 extended resource names whose PodSets and containers receive ComputeDomain metadata. |
 | `--teardown-timeout` | `5m` | Maximum wait (`0s` to `1h`) for active labeled Pods to stop before the controller deletes a stale `ComputeDomain`; `0s` deletes immediately. Does not apply when a `Workload` (or its parent `Job`/`JobSet`) is deleted and Kubernetes garbage collection removes the owned `ComputeDomain` via `OwnerReference`. |
+| `--pending-timeout` | `10m` | Maximum wait (`0s` to disable, or `1m` to `24h`) for a managed `AdmissionCheck` on a `Workload` with reserved quota to stay `Pending` before transitioning to `Retry` with exponential backoff (`60s` base, `1h` cap) so Kueue releases quota. Set to at least `--teardown-timeout` so active-pod teardown can finish before `Retry`. Duplicate managed checks on one `Workload` transition to `Rejected` immediately. |
 | `--cleanup-resync-period` | `10m` | Periodic resync interval (`1m` to `24h`) for managed `ComputeDomain` objects. |
 | `--leader-elect` | `false` | Enable leader election (`true` in the default deployment manifests). |
 | `--metrics-bind-address` | `0` | Metrics bind address (`:8443` in `config/default`, `0` disables metrics). |
@@ -94,7 +95,7 @@ Alert recommendations (adjust the thresholds to your cluster):
 - Create requests fail: `sum(rate(computedomain_controller_computedomains_created_total{result="error"}[15m])) / sum(rate(computedomain_controller_computedomains_created_total[15m])) > 0.1`. Use the same query with `computedomain_controller_computedomains_deleted_total` for delete requests.
 - The admission check is slow: `histogram_quantile(0.95, sum by (le) (rate(computedomain_controller_admission_check_wait_time_seconds_bucket[30m]))) > 80`.
 
-The controller records these Events on the Workload (or on the ComputeDomain for `ComputeDomainTeardownTimeout` when the Workload is gone): `ComputeDomainCreated`, `ComputeDomainDeleted`, `ComputeDomainCreateFailed`, `ComputeDomainDeleteFailed`, `ComputeDomainTeardownTimeout`, `DuplicateAdmissionChecks`, `ClaimTemplateNotReady`.
+The controller records these Events on the Workload (or on the ComputeDomain for `ComputeDomainTeardownTimeout` when the Workload is gone): `ComputeDomainCreated`, `ComputeDomainDeleted`, `ComputeDomainCreateFailed`, `ComputeDomainDeleteFailed`, `ComputeDomainTeardownTimeout`, `DuplicateAdmissionChecks`, `ClaimTemplateNotReady`, `AdmissionCheckPendingTimeout`.
 
 ## Deployment
 
