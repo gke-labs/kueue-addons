@@ -46,6 +46,7 @@ const (
 	consistentlyDuration            = 250 * time.Millisecond
 	pollInterval                    = 50 * time.Millisecond
 	integrationClaimTemplateTimeout = 2 * time.Second
+	integrationPendingTimeout       = 6 * time.Second
 )
 
 var (
@@ -108,6 +109,7 @@ var _ = ginkgo.BeforeSuite(func() {
 		mgr.GetEventRecorder(constants.ControllerName),
 		sets.New[corev1.ResourceName]("nvidia.com/gpu"),
 		controller.WithClaimTemplateTimeout(integrationClaimTemplateTimeout),
+		controller.WithPendingTimeout(integrationPendingTimeout),
 	).SetupWithManager(mgr)).To(gomega.Succeed())
 
 	mgrDone = make(chan struct{})

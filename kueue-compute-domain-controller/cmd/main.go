@@ -107,6 +107,7 @@ func main() {
 		"Loaded controller configuration",
 		"managedResources", sets.List(cfg.ManagedResources),
 		"teardownTimeout", cfg.TeardownTimeout,
+		"pendingTimeout", cfg.PendingTimeout,
 		"cleanupResyncPeriod", cfg.CleanupResyncPeriod,
 		"webhookPort", cfg.WebhookPort,
 		"internalCertManagement", cfg.InternalCertManagement.Enable,
@@ -259,6 +260,7 @@ func main() {
 		mgr.GetAPIReader(),
 		mgr.GetEventRecorder(constants.ControllerName),
 		cfg.ManagedResources,
+		controller.WithPendingTimeout(cfg.PendingTimeout),
 		controller.WithRoleTracker(roleTracker),
 	).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "Workload")

@@ -484,7 +484,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("keeps duplicate managed AdmissionChecks Pending and emits Warning", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("rejects duplicate managed AdmissionChecks and emits Warning", func(ctx ginkgo.SpecContext) {
 		managedAC2 := utiltesting.MakeAdmissionCheck(string(managedCheck2Name)).
 			ControllerName(constants.ControllerName).
 			Obj()
@@ -518,7 +518,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
 			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
 			for _, check := range gotWL.Status.AdmissionChecks {
-				g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStateRejected))
 				g.Expect(check.Message).To(gomega.ContainSubstring("multiple AdmissionChecks"))
 			}
 
@@ -531,11 +531,12 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			)))
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("drifting one check message and verifying SSA re-applies all owned Pending checks cleanly")
+		ginkgo.By("resetting one check back to Pending and verifying SSA rejects it cleanly")
 		gomega.Eventually(func(g gomega.Gomega) {
 			current := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
-			current.Status.AdmissionChecks[0].Message = "drifted"
+			current.Status.AdmissionChecks[0].State = kueue.CheckStatePending
+			current.Status.AdmissionChecks[0].Message = "reset"
 			g.Expect(k8sClient.Status().Update(ctx, current)).To(gomega.Succeed())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
@@ -544,7 +545,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
 			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
 			for _, check := range gotWL.Status.AdmissionChecks {
-				g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+				g.Expect(check.State).To(gomega.Equal(kueue.CheckStateRejected))
 				g.Expect(check.Message).To(gomega.ContainSubstring("multiple AdmissionChecks"))
 			}
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
@@ -812,13 +813,28 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
 			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(2))
 			for _, c := range gotWL.Status.AdmissionChecks {
-				g.Expect(c.State).To(gomega.Equal(kueue.CheckStatePending))
+				g.Expect(c.State).To(gomega.Equal(kueue.CheckStateRejected))
 				g.Expect(c.Message).To(gomega.ContainSubstring("multiple AdmissionChecks"))
 			}
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
-		ginkgo.By("deleting the second AdmissionCheck object allows the remaining check to proceed without SSA 422")
+		ginkgo.By("deleting the second AdmissionCheck and resetting checks to Pending allows recovery without SSA 422")
 		gomega.Expect(k8sClient.Delete(ctx, managedAC2)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			err := mgrClient.Get(ctx, client.ObjectKeyFromObject(managedAC2), &kueue.AdmissionCheck{})
+			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			current := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
+			reset := utiltesting.FromWorkload(current).
+				AdmissionChecks(
+					utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(now).Obj(),
+					utiltesting.MakeAdmissionCheckState(managedCheck2Name).LastTransitionTime(now).Obj(),
+				).
+				Obj()
+			g.Expect(k8sClient.Status().Update(ctx, reset)).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		var newCD nvv1beta1.ComputeDomain
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -967,6 +983,146 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			cdList := &nvv1beta1.ComputeDomainList{}
 			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
 			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("retries Pending check on timeout and preserves RetryCount", func(ctx ginkgo.SpecContext) {
+		wl := utiltesting.MakeWorkload("pending-timeout-wl", ns.Name).
+			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		nearExpiry := time.Now().UTC().Truncate(time.Second).Add(-integrationPendingTimeout + 3*time.Second)
+		wl = utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), nearExpiry).
+			AdmissionChecks(
+				utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(nearExpiry).RetryCount(1).Obj(),
+			).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		ginkgo.By("waiting for an unactivated ComputeDomain before pending timeout")
+		var initialCD nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			initialCD = cdList.Items[0]
+			g.Expect(initialCD.Annotations).NotTo(gomega.HaveKey(constants.ActivatedAnnotation))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("waiting for Retry transition, backoff, Warning event, and deletion of unactivated ComputeDomain")
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			check := gotWL.Status.AdmissionChecks[0]
+			g.Expect(check.State).To(gomega.Equal(kueue.CheckStateRetry))
+			g.Expect(check.RequeueAfterSeconds).To(gomega.HaveValue(gomega.Equal(int32(120))))
+			g.Expect(check.RetryCount).To(gomega.HaveValue(gomega.Equal(int32(1))))
+			g.Expect(check.Message).To(gomega.ContainSubstring("Timed out after"))
+
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.BeEmpty())
+
+			evList := &eventsv1.EventList{}
+			g.Expect(k8sClient.List(ctx, evList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(evList.Items).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", corev1.EventTypeNormal),
+				gomega.HaveField("Reason", "ComputeDomainDeleted"),
+				gomega.HaveField("Regarding.Name", wl.Name),
+				gomega.HaveField("Note", gomega.ContainSubstring(initialCD.Name)),
+			)))
+			g.Expect(evList.Items).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", corev1.EventTypeWarning),
+				gomega.HaveField("Reason", "AdmissionCheckPendingTimeout"),
+				gomega.HaveField("Regarding.Name", wl.Name),
+			)))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		ginkgo.By("simulating Kueue reset to Pending and verifying Ready clears RequeueAfterSeconds")
+		retryAt := time.Now().UTC()
+		gomega.Eventually(func(g gomega.Gomega) {
+			current := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), current)).To(gomega.Succeed())
+			patch := client.MergeFrom(current.DeepCopy())
+			current.Status.AdmissionChecks[0].State = kueue.CheckStatePending
+			current.Status.AdmissionChecks[0].LastTransitionTime = metav1.NewTime(retryAt)
+			current.Status.AdmissionChecks[0].Message = "Reset to Pending after eviction"
+			current.Status.AdmissionChecks[0].RetryCount = new(int32(2))
+			g.Expect(k8sClient.Status().Patch(ctx, current, patch)).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		var newCD nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			newCD = cdList.Items[0]
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		rct := utiltesting.MakeResourceClaimTemplate(newCD.Name, ns.Name).
+			ComputeDomainUID(newCD.UID).
+			WorkloadTarget().
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			check := gotWL.Status.AdmissionChecks[0]
+			g.Expect(check.State).To(gomega.Equal(kueue.CheckStateReady))
+			g.Expect(check.RetryCount).To(gomega.HaveValue(gomega.Equal(int32(2))))
+			g.Expect(check.RequeueAfterSeconds).To(gomega.BeNil())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("retries stale CD wait on timeout without deleting it", func(ctx ginkgo.SpecContext) {
+		wl := utiltesting.MakeWorkload("stale-timeout-wl", ns.Name).
+			PodSets(utiltesting.MakePodSet(workersPodSet, 1).Container("trainer", gpuOne, gpuOne).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+		staleCD := utiltesting.MakeComputeDomain("stale-timeout-cd", ns.Name).
+			OwnerWorkload(wl).
+			Activated("v1:stale-prior-attempt").
+			Obj()
+		gomega.Expect(k8sClient.Create(ctx, staleCD)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(staleCD), &nvv1beta1.ComputeDomain{})).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		nearExpiry := time.Now().UTC().Truncate(time.Second).Add(-integrationPendingTimeout + 3*time.Second)
+		wl = utiltesting.FromWorkload(wl).
+			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), nearExpiry).
+			AdmissionChecks(utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(nearExpiry).Obj()).
+			Obj()
+		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		ginkgo.By("waiting for Pending message referencing the stale ComputeDomain before timeout")
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			check := gotWL.Status.AdmissionChecks[0]
+			g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+			g.Expect(check.Message).To(gomega.ContainSubstring(staleCD.Name))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			check := gotWL.Status.AdmissionChecks[0]
+			g.Expect(check.State).To(gomega.Equal(kueue.CheckStateRetry))
+			g.Expect(check.RequeueAfterSeconds).To(gomega.HaveValue(gomega.Equal(int32(60))))
+
+			gotCD := &nvv1beta1.ComputeDomain{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(staleCD), gotCD)).To(gomega.Succeed())
+			g.Expect(gotCD.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
 		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 	})
 })
