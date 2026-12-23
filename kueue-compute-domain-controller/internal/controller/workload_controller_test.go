@@ -52,6 +52,7 @@ import (
 	kueueac "sigs.k8s.io/kueue/client-go/applyconfiguration/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/config"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 	utiltesting "github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/util/testing"
@@ -94,6 +95,7 @@ type workloadReconcilerTestCase struct {
 	cdDeleteErr                 error
 	cdPatchErr                  error
 	statusApplyErr              error
+	statusApplyErrs             []error
 	apiReaderListErr            error
 	wantResult                  ctrl.Result
 	wantErr                     error
@@ -101,6 +103,7 @@ type workloadReconcilerTestCase struct {
 	wantComputeDomains          []*nvv1beta1.ComputeDomain
 	wantEvents                  []string
 	wantWriteOrder              []string
+	wantDeletedCDNames          []string
 	wantStatusApplyCount        int
 	wantAPIReaderGetCount       *int
 	wantAPIReaderListCount      *int
@@ -118,9 +121,9 @@ func TestWorkloadReconciler(t *testing.T) {
 	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	earlier := now.Add(-10 * time.Second)
 	expired := now.Add(-45 * time.Second)
-	pendingTimedOut := now.Add(-defaultPendingTimeout)
-	pendingNearExpiry := now.Add(-defaultPendingTimeout + 5*time.Second)
-	defaultPendingRemaining := defaultPendingTimeout - 10*time.Second
+	pendingTimedOut := now.Add(-config.DefaultPendingTimeout)
+	pendingNearExpiry := now.Add(-config.DefaultPendingTimeout + 5*time.Second)
+	defaultPendingRemaining := config.DefaultPendingTimeout - 10*time.Second
 	transitionTime := metav1.NewTime(earlier)
 
 	errCreateFailed := errors.New("computedomain create failed")
@@ -438,6 +441,28 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantStatusApplyCount:  1,
 			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName},
 			wantFieldOwners:       []string{checkFieldOwner(testACName)},
+		},
+		"duplicate managed admission checks emit Warning and return conflict when second apply fails": {
+			workload: baseWL.Clone().
+				AdmissionChecks(pendingCheck, pendingCheck2, otherCheck).
+				Obj(),
+			admissionChecks: []*kueue.AdmissionCheck{managedAC, managedAC2, otherAC},
+			statusApplyErrs: []error{nil, errApplyConflict},
+			wantErr:         errApplyConflict,
+			wantChecks: []kueue.AdmissionCheckState{
+				{
+					Name:               testACName,
+					State:              kueue.CheckStateRejected,
+					LastTransitionTime: metav1.NewTime(now),
+					Message:            msgDuplicateAdmissionChecks,
+				},
+			},
+			wantEvents: []string{
+				wantDuplicateWarningEvent,
+			},
+			wantStatusApplyCount:  2,
+			wantAppliedCheckNames: []kueue.AdmissionCheckReference{testACName, testACName2},
+			wantFieldOwners:       []string{checkFieldOwner(testACName), checkFieldOwner(testACName2)},
 		},
 		"no matching podsets deletes unactivated ComputeDomain and marks Ready": {
 			workload: baseWL.Clone().
@@ -1470,7 +1495,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			},
 			wantStatusApplyCount: 1,
 			wantWaitTimeCount:    1,
-			wantWaitTimeSum:      defaultPendingTimeout.Seconds(),
+			wantWaitTimeSum:      config.DefaultPendingTimeout.Seconds(),
 		},
 		"missing ResourceClaimTemplate after pending timeout keeps activated ComputeDomain": {
 			workload: baseWL.Clone().
@@ -1542,6 +1567,7 @@ func TestWorkloadReconciler(t *testing.T) {
 			wantEvents: []string{
 				`Warning AdmissionCheckPendingTimeout Timed out after 10m0s: Waiting for ComputeDomain "` + testComputeDomainName + `" to appear in cache`,
 			},
+			wantDeletedCDNames:     []string{testComputeDomainName},
 			wantStatusApplyCount:   1,
 			wantAPIReaderListCount: new(1),
 		},
@@ -1581,7 +1607,10 @@ type reconcileWriteTracker struct {
 	cdCreateErr        error
 	cdDeleteErr        error
 	cdPatchErr         error
+	statusApplyErrs    []error
+	statusApplyCall    int
 	writeOrder         []string
+	deletedCDNames     []string
 	apiReaderGetCount  int
 	apiReaderListCount int
 	cdPatchHasRV       bool
@@ -1595,6 +1624,27 @@ func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Func
 		tr.mu.Unlock()
 	}
 	funcs := tr.statusApply.InterceptorFuncs()
+	if len(tr.statusApplyErrs) > 0 {
+		baseApply := funcs.SubResourceApply
+		funcs.SubResourceApply = func(
+			ctx context.Context,
+			c client.Client,
+			subResourceName string,
+			obj runtime.ApplyConfiguration,
+			opts ...client.SubResourceApplyOption,
+		) error {
+			tr.mu.Lock()
+			idx := tr.statusApplyCall
+			tr.statusApplyCall++
+			var nextErr error
+			if idx < len(tr.statusApplyErrs) {
+				nextErr = tr.statusApplyErrs[idx]
+			}
+			tr.statusApply.ApplyErr = nextErr
+			tr.mu.Unlock()
+			return baseApply(ctx, c, subResourceName, obj, opts...)
+		}
+	}
 	funcs.Create = func(
 		ctx context.Context,
 		c client.WithWatch,
@@ -1638,11 +1688,14 @@ func (tr *reconcileWriteTracker) interceptorFuncs(t *testing.T) interceptor.Func
 		obj client.Object,
 		opts ...client.DeleteOption,
 	) error {
-		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok {
+		if cd, ok := obj.(*nvv1beta1.ComputeDomain); ok {
 			assertComputeDomainDeletePreconditions(t, obj, opts...)
-		}
-		if _, ok := obj.(*nvv1beta1.ComputeDomain); ok && tr.cdDeleteErr != nil {
-			return tr.cdDeleteErr
+			tr.mu.Lock()
+			tr.deletedCDNames = append(tr.deletedCDNames, cd.Name)
+			tr.mu.Unlock()
+			if tr.cdDeleteErr != nil {
+				return tr.cdDeleteErr
+			}
 		}
 		return c.Delete(ctx, obj, opts...)
 	}
@@ -1808,13 +1861,42 @@ func (tr *reconcileWriteTracker) assertStatusApply(t *testing.T, tc workloadReco
 	}
 }
 
+func (tr *reconcileWriteTracker) assertWrites(t *testing.T, tc workloadReconcilerTestCase) {
+	t.Helper()
+
+	if tc.wantAPIReaderGetCount != nil {
+		if diff := cmp.Diff(*tc.wantAPIReaderGetCount, tr.apiReaderGetCount); diff != "" {
+			t.Errorf("unexpected uncached APIReader Get count (-want,+got):\n%s", diff)
+		}
+	}
+	if tc.wantAPIReaderListCount != nil {
+		if diff := cmp.Diff(*tc.wantAPIReaderListCount, tr.apiReaderListCount); diff != "" {
+			t.Errorf("unexpected uncached APIReader List count (-want,+got):\n%s", diff)
+		}
+	}
+	if tc.wantCDPatchHasRV && (!tr.cdPatchHasRV || tr.cdPatchMissingRV) {
+		t.Errorf("expected every ComputeDomain activation patch to include optimistic lock resourceVersion")
+	}
+	if tc.wantWriteOrder != nil {
+		if diff := cmp.Diff(tc.wantWriteOrder, tr.writeOrder); diff != "" {
+			t.Errorf("unexpected write order (-want,+got):\n%s", diff)
+		}
+	}
+	if tc.wantDeletedCDNames != nil {
+		if diff := cmp.Diff(tc.wantDeletedCDNames, tr.deletedCDNames); diff != "" {
+			t.Errorf("unexpected deleted ComputeDomain names (-want,+got):\n%s", diff)
+		}
+	}
+}
+
 func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadReconcilerTestCase) {
 	t.Helper()
 
 	tracker := &reconcileWriteTracker{
-		cdCreateErr: tc.cdCreateErr,
-		cdDeleteErr: tc.cdDeleteErr,
-		cdPatchErr:  tc.cdPatchErr,
+		cdCreateErr:     tc.cdCreateErr,
+		cdDeleteErr:     tc.cdDeleteErr,
+		cdPatchErr:      tc.cdPatchErr,
+		statusApplyErrs: tc.statusApplyErrs,
 		statusApply: utiltesting.StatusApplyRecorder[*kueueac.WorkloadApplyConfiguration]{
 			ApplyErr: tc.statusApplyErr,
 		},
@@ -1874,24 +1956,7 @@ func runWorkloadReconcilerTestCase(t *testing.T, now time.Time, tc workloadRecon
 		t.Errorf("unexpected Reconcile() result (-want,+got):\n%s", diff)
 	}
 	tracker.assertStatusApply(t, tc)
-	if tc.wantAPIReaderGetCount != nil {
-		if diff := cmp.Diff(*tc.wantAPIReaderGetCount, tracker.apiReaderGetCount); diff != "" {
-			t.Errorf("unexpected uncached APIReader Get count (-want,+got):\n%s", diff)
-		}
-	}
-	if tc.wantAPIReaderListCount != nil {
-		if diff := cmp.Diff(*tc.wantAPIReaderListCount, tracker.apiReaderListCount); diff != "" {
-			t.Errorf("unexpected uncached APIReader List count (-want,+got):\n%s", diff)
-		}
-	}
-	if tc.wantCDPatchHasRV && (!tracker.cdPatchHasRV || tracker.cdPatchMissingRV) {
-		t.Errorf("expected every ComputeDomain activation patch to include optimistic lock resourceVersion")
-	}
-	if tc.wantWriteOrder != nil {
-		if diff := cmp.Diff(tc.wantWriteOrder, tracker.writeOrder); diff != "" {
-			t.Errorf("unexpected write order (-want,+got):\n%s", diff)
-		}
-	}
+	tracker.assertWrites(t, tc)
 
 	var gotEvents []string
 	for len(fakeRecorder.Events) > 0 {

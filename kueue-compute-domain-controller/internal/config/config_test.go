@@ -429,7 +429,7 @@ func TestConfigFlagsAndValidate(t *testing.T) {
 			if diff := cmp.Diff(tc.wantTeardownTimeout, cfg.TeardownTimeout); diff != "" {
 				t.Errorf("unexpected TeardownTimeout (-want,+got):\n%s", diff)
 			}
-			wantPendingTimeout := defaultPendingTimeout
+			wantPendingTimeout := DefaultPendingTimeout
 			if tc.wantPendingTimeout != nil {
 				wantPendingTimeout = *tc.wantPendingTimeout
 			}

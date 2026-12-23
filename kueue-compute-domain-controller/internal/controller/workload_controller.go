@@ -51,13 +51,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/api"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 
+	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/config"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/constants"
 	"github.com/gke-labs/kueue-addons/kueue-compute-domain-controller/internal/metrics"
 )
 
 const (
 	defaultClaimTemplateTimeout       = 30 * time.Second
-	defaultPendingTimeout             = 10 * time.Minute
 	retryBackoffBaseSeconds     int32 = 60
 	retryBackoffMaxSeconds      int32 = 3600
 	maxCreateAttempts                 = 5
@@ -156,7 +156,7 @@ func NewWorkloadReconciler(
 		clock:                clock.RealClock{},
 		randSuffix:           func() string { return rand.String(computeDomainSuffixLen) },
 		claimTemplateTimeout: defaultClaimTemplateTimeout,
-		pendingTimeout:       defaultPendingTimeout,
+		pendingTimeout:       config.DefaultPendingTimeout,
 	}
 	for _, opt := range opts {
 		opt(r)

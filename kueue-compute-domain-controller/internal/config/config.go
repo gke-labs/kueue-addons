@@ -38,7 +38,9 @@ const (
 	minTeardownTimeout     = time.Duration(0)
 	maxTeardownTimeout     = time.Hour
 
-	defaultPendingTimeout = 10 * time.Minute
+	// DefaultPendingTimeout is the default maximum duration a managed AdmissionCheck on a
+	// Workload with reserved quota may remain Pending before transitioning to Retry.
+	DefaultPendingTimeout = 10 * time.Minute
 	minPendingTimeout     = time.Minute
 	maxPendingTimeout     = 24 * time.Hour
 
@@ -125,7 +127,7 @@ func New() *Config {
 	return &Config{
 		managedResourcesRaw: defaultManagedResources,
 		TeardownTimeout:     defaultTeardownTimeout,
-		PendingTimeout:      defaultPendingTimeout,
+		PendingTimeout:      DefaultPendingTimeout,
 		CleanupResyncPeriod: defaultCleanupResyncPeriod,
 		WebhookPort:         defaultWebhookPort,
 		InternalCertManagement: InternalCertManagement{
@@ -159,9 +161,13 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		&c.PendingTimeout,
 		"pending-timeout",
 		c.PendingTimeout,
-		"Maximum wait for a reserved Workload AdmissionCheck to remain Pending before transitioning to Retry "+
-			"(0s to disable, or 1m to 24h). "+
-			"When non-zero, set this to at least --teardown-timeout so active-pod teardown can finish before Retry.",
+		fmt.Sprintf(
+			"Maximum wait for a reserved Workload AdmissionCheck to remain Pending before transitioning to Retry "+
+				"(0s to disable, or %s to %s). "+
+				"When non-zero, set this to at least --teardown-timeout so active-pod teardown can finish before Retry.",
+			minPendingTimeout,
+			maxPendingTimeout,
+		),
 	)
 	fs.DurationVar(
 		&c.CleanupResyncPeriod,

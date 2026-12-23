@@ -484,7 +484,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 		}, consistentlyDuration, pollInterval).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("keeps duplicate managed AdmissionChecks Pending and emits Warning", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("rejects duplicate managed AdmissionChecks and emits Warning", func(ctx ginkgo.SpecContext) {
 		managedAC2 := utiltesting.MakeAdmissionCheck(string(managedCheck2Name)).
 			ControllerName(constants.ControllerName).
 			Obj()
@@ -992,7 +992,7 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
 
-		nearExpiry := time.Now().UTC().Add(-integrationPendingTimeout + time.Second)
+		nearExpiry := time.Now().UTC().Truncate(time.Second).Add(-integrationPendingTimeout + 3*time.Second)
 		wl = utiltesting.FromWorkload(wl).
 			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), nearExpiry).
 			AdmissionChecks(
@@ -1000,6 +1000,16 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			).
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		ginkgo.By("waiting for an unactivated ComputeDomain before pending timeout")
+		var initialCD nvv1beta1.ComputeDomain
+		gomega.Eventually(func(g gomega.Gomega) {
+			cdList := &nvv1beta1.ComputeDomainList{}
+			g.Expect(k8sClient.List(ctx, cdList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(cdList.Items).To(gomega.HaveLen(1))
+			initialCD = cdList.Items[0]
+			g.Expect(initialCD.Annotations).NotTo(gomega.HaveKey(constants.ActivatedAnnotation))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		ginkgo.By("waiting for Retry transition, backoff, Warning event, and deletion of unactivated ComputeDomain")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -1018,6 +1028,12 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 
 			evList := &eventsv1.EventList{}
 			g.Expect(k8sClient.List(ctx, evList, client.InNamespace(ns.Name))).To(gomega.Succeed())
+			g.Expect(evList.Items).To(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Type", corev1.EventTypeNormal),
+				gomega.HaveField("Reason", "ComputeDomainDeleted"),
+				gomega.HaveField("Regarding.Name", wl.Name),
+				gomega.HaveField("Note", gomega.ContainSubstring(initialCD.Name)),
+			)))
 			g.Expect(evList.Items).To(gomega.ContainElement(gomega.And(
 				gomega.HaveField("Type", corev1.EventTypeWarning),
 				gomega.HaveField("Reason", "AdmissionCheckPendingTimeout"),
@@ -1075,12 +1091,26 @@ var _ = ginkgo.Describe("WorkloadReconciler", func() {
 			Obj()
 		gomega.Expect(k8sClient.Create(ctx, staleCD)).To(gomega.Succeed())
 
-		nearExpiry := time.Now().UTC().Add(-integrationPendingTimeout + time.Second)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(mgrClient.Get(ctx, client.ObjectKeyFromObject(staleCD), &nvv1beta1.ComputeDomain{})).To(gomega.Succeed())
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
+
+		nearExpiry := time.Now().UTC().Truncate(time.Second).Add(-integrationPendingTimeout + 3*time.Second)
 		wl = utiltesting.FromWorkload(wl).
 			ReserveQuotaAt(utiltesting.MakeAdmission(testClusterQueue).PodSet(workersPodSet, 1).Obj(), nearExpiry).
 			AdmissionChecks(utiltesting.MakeAdmissionCheckState(managedCheckName).LastTransitionTime(nearExpiry).Obj()).
 			Obj()
 		gomega.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
+
+		ginkgo.By("waiting for Pending message referencing the stale ComputeDomain before timeout")
+		gomega.Eventually(func(g gomega.Gomega) {
+			gotWL := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), gotWL)).To(gomega.Succeed())
+			g.Expect(gotWL.Status.AdmissionChecks).To(gomega.HaveLen(1))
+			check := gotWL.Status.AdmissionChecks[0]
+			g.Expect(check.State).To(gomega.Equal(kueue.CheckStatePending))
+			g.Expect(check.Message).To(gomega.ContainSubstring(staleCD.Name))
+		}, eventuallyTimeout, pollInterval).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			gotWL := &kueue.Workload{}
